@@ -1,0 +1,103 @@
+# Pre-commit configuration for Agent Sandbox Platform
+# Go (backend) + React/TypeScript (frontend)
+default_language_version:
+  node: '20'
+
+repos:
+  # =============================================================================
+  # 공통 체크 (모든 파일)
+  # =============================================================================
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.5.0
+    hooks:
+      - id: trailing-whitespace
+        stages: [pre-commit]
+      - id: end-of-file-fixer
+        stages: [pre-commit]
+      - id: check-yaml
+        stages: [pre-commit]
+        args: ['--unsafe']
+        exclude: |
+          (?x)^(
+              helm/.*/templates/.*\.yaml$
+          )$
+      - id: check-json
+        stages: [pre-commit]
+        exclude: (tsconfig.*\.json$|\.vscode/)
+      - id: check-toml
+        stages: [pre-commit]
+      - id: check-merge-conflict
+        stages: [pre-commit]
+      - id: check-added-large-files
+        stages: [pre-commit]
+        args: ['--maxkb=5000']
+      - id: mixed-line-ending
+        stages: [pre-commit]
+        args: ['--fix=lf']
+
+  # =============================================================================
+  # Go (backend)
+  # =============================================================================
+  - repo: local
+    hooks:
+      - id: go-build
+        name: Go build
+        stages: [pre-commit]
+        entry: bash -c 'cd backend && go build ./...'
+        language: system
+        files: ^backend/.*\.go$
+        pass_filenames: false
+
+      - id: go-vet
+        name: Go vet
+        stages: [pre-commit]
+        entry: bash -c 'cd backend && go vet ./...'
+        language: system
+        files: ^backend/.*\.go$
+        pass_filenames: false
+
+      - id: go-fmt
+        name: Go fmt
+        stages: [pre-commit]
+        entry: bash -c 'cd backend && gofmt -l -w .'
+        language: system
+        files: ^backend/.*\.go$
+        pass_filenames: false
+
+  # =============================================================================
+  # TypeScript/React (frontend)
+  # =============================================================================
+  - repo: local
+    hooks:
+      - id: frontend-typecheck
+        name: TypeScript type-check
+        stages: [pre-commit]
+        entry: bash -c 'cd frontend && npx tsc --noEmit'
+        language: system
+        files: ^frontend/.*\.(ts|tsx)$
+        pass_filenames: false
+
+  # =============================================================================
+  # 커밋 메시지 검증
+  # =============================================================================
+  - repo: local
+    hooks:
+      - id: commit-msg-format
+        name: Commit message format check
+        entry: .githooks/commit-msg
+        language: script
+        stages: [commit-msg]
+        always_run: true
+
+  # =============================================================================
+  # 브랜치 보호 (main 직접 push 방지)
+  # =============================================================================
+  - repo: local
+    hooks:
+      - id: protect-branches
+        name: Protect main branch
+        entry: .githooks/pre-push
+        language: script
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true

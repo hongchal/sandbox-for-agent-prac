@@ -1,0 +1,23 @@
+#!/bin/bash
+# Commit message format: type: description
+# Examples: feat: add agent executor, fix: resolve nil panic, docs: update SPEC
+#
+# Allowed types: feat, fix, docs, refactor, test, chore, ci, style
+
+commit_msg=$(cat "$1")
+pattern="^(feat|fix|docs|refactor|test|chore|ci|style)(\(.+\))?: .+"
+
+if ! echo "$commit_msg" | grep -qE "$pattern"; then
+    echo "❌ Invalid commit message format."
+    echo ""
+    echo "Expected: <type>: <description>"
+    echo "Types: feat, fix, docs, refactor, test, chore, ci, style"
+    echo ""
+    echo "Examples:"
+    echo "  feat: add agent executor"
+    echo "  fix: resolve nil pointer in ListFiles"
+    echo "  docs: update architecture design"
+    echo ""
+    echo "Your message: $commit_msg"
+    exit 1
+fi

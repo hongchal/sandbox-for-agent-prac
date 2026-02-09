@@ -1,4 +1,4 @@
-.PHONY: help dev dev-k8s build test deploy clean k8s-local k8s-deploy k8s-delete swagger
+.PHONY: help dev dev-k8s build test deploy clean k8s-local k8s-deploy k8s-delete swagger setup-hooks test-pre-commit
 
 # Variables
 HELM_RELEASE := agent-sandbox
@@ -106,6 +106,27 @@ test-frontend: ## Run frontend tests
 lint: ## Run linters
 	cd backend && golangci-lint run
 	cd frontend && npm run lint
+
+# =============================================================================
+# Git Hooks / Pre-commit
+# =============================================================================
+
+setup-hooks: ## Setup git hooks and pre-commit
+	@echo "Setting up git hooks..."
+	@git config core.hooksPath .githooks
+	@if command -v pre-commit &> /dev/null; then \
+		pre-commit install; \
+		pre-commit install --hook-type commit-msg; \
+		pre-commit install --hook-type pre-push; \
+		echo "pre-commit hooks installed"; \
+	else \
+		echo "pre-commit not found. Install: pip install pre-commit"; \
+		echo "Using .githooks directory directly"; \
+	fi
+	@echo "Done! Git hooks are active."
+
+test-pre-commit: ## Test pre-commit hooks without committing
+	pre-commit run --all-files
 
 # =============================================================================
 # Kubernetes - Local (OrbStack)
