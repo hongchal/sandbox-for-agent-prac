@@ -1,0 +1,41 @@
+# Agent Sandbox Platform Configuration
+# Non-secret configuration values
+
+server:
+  port: 8080
+  environment: development
+
+sandbox:
+  namespace: agent-sandbox-workloads
+  runtimeClass: kata
+  defaultImage: ghcr.io/agent-sandbox/agent-runtime:latest
+  timeout: 3600
+  maxConcurrent: 10
+  resources:
+    cpu: "1"
+    memory: "512Mi"
+    storage: "1Gi"
+
+agents:
+  templatesDir: agents
+  defaultProvider: anthropic
+  defaultModel: claude-opus-4-6
+
+llm:
+  providers:
+    - name: anthropic
+      models:
+        - claude-opus-4-6
+        - claude-sonnet-4-6
+    - name: openai
+      models:
+        - gpt-4o
+        - gpt-4o-mini
+
+cost:
+  defaultLimit: 100.0
+  warningThreshold: 0.8
+
+logging:
+  level: info
+  format: json

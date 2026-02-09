@@ -1,0 +1,22 @@
+# Namespace for sandbox workloads (Kata Containers pods)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.sandbox.namespace }}
+  labels:
+    {{- include "agent-sandbox.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox-workloads
+{{- if ne .Values.global.environment "development" }}
+---
+# RuntimeClass for Kata Containers (production only)
+# Requires Kata Containers to be installed on the cluster
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: {{ .Values.sandbox.runtimeClass }}
+handler: {{ .Values.sandbox.runtimeClass }}
+overhead:
+  podFixed:
+    memory: "160Mi"
+    cpu: "250m"
+{{- end }}

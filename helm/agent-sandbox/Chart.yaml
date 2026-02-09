@@ -1,0 +1,14 @@
+apiVersion: v2
+name: agent-sandbox
+description: Agent Sandbox Platform - Safe environment for AI agent execution
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+keywords:
+  - ai
+  - agent
+  - sandbox
+  - kubernetes
+  - kata-containers
+maintainers:
+  - name: Agent Sandbox Team

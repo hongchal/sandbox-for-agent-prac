@@ -1,0 +1,15 @@
+server:
+  port: 8080
+  host: "0.0.0.0"
+
+database:
+  maxOpenConns: 25
+  maxIdleConns: 5
+
+llm:
+  defaultProvider: anthropic
+  defaultModel: claude-opus-4-6
+  
+sandbox:
+  defaultImage: "node:20-slim"
+  timeout: 3600

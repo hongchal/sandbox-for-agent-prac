@@ -1,0 +1,191 @@
+# Agent Sandbox Platform Configuration
+# This file contains all configurable values for the platform
+
+# Global settings
+global:
+  namespace: agent-sandbox
+  environment: development
+
+# API Server configuration
+apiServer:
+  replicaCount: 1
+  image:
+    repository: agent-sandbox/api-server
+    tag: latest
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 8080
+  resources:
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+  env:
+    LOG_LEVEL: info
+
+# Frontend configuration
+frontend:
+  replicaCount: 1
+  image:
+    repository: agent-sandbox/frontend
+    tag: latest
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 3000
+  resources:
+    limits:
+      cpu: "200m"
+      memory: "256Mi"
+    requests:
+      cpu: "50m"
+      memory: "64Mi"
+
+# Database configuration
+database:
+  # Use external database (recommended for production)
+  external: false
+  host: ""
+  port: 5432
+  name: agent_sandbox
+  user: postgres
+  password: postgres
+  # Internal PostgreSQL (for development)
+  internal:
+    enabled: true
+    image:
+      repository: postgres
+      tag: "15-alpine"
+    persistence:
+      enabled: true
+      size: 10Gi
+      storageClass: ""
+    resources:
+      limits:
+        cpu: "500m"
+        memory: "512Mi"
+      requests:
+        cpu: "100m"
+        memory: "128Mi"
+
+# Sandbox configuration - Kata Containers
+sandbox:
+  # Runtime class for Kata Containers
+  runtimeClass: kata
+  # Namespace for sandbox pods
+  namespace: agent-sandbox-workloads
+  # Default agent runtime image
+  defaultImage: ghcr.io/agent-sandbox/agent-runtime:latest
+  # Resource limits for sandbox pods
+  resources:
+    limits:
+      cpu: "1"
+      memory: "512Mi"
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+  # Storage limit for workspace
+  storageLimit: 1Gi
+  # Pod timeout (seconds)
+  timeout: 3600
+  # Maximum concurrent sandboxes
+  maxConcurrent: 10
+
+# Agent templates configuration
+agents:
+  # Directory to load agent templates from
+  templatesDir: /app/agents
+  # Default LLM provider
+  defaultProvider: anthropic
+  # Default model
+  defaultModel: claude-opus-4-6
+
+# LLM Configuration (set via secrets)
+llm:
+  # Provider configurations are set via environment variables/secrets
+  # ANTHROPIC_API_KEY, OPENAI_API_KEY, etc.
+  providers:
+    - name: anthropic
+      models:
+        - claude-opus-4-6
+        - claude-sonnet-4-6
+    - name: openai
+      models:
+        - gpt-4o
+        - gpt-4o-mini
+
+# Persistence (for PostgreSQL data)
+persistence:
+  enabled: true
+  accessModes:
+    - ReadWriteOnce
+  size: 10Gi
+  storageClass: ""
+
+# Ingress configuration (Nginx - OrbStack built-in)
+ingress:
+  enabled: true
+  className: nginx
+  host: agent-sandbox.local
+  annotations: {}
+  tls: []
+
+# Service Account
+serviceAccount:
+  create: true
+  name: agent-sandbox
+  annotations: {}
+
+# RBAC configuration
+rbac:
+  create: true
+  # Permissions needed to create sandbox pods
+  rules:
+    - apiGroups: [""]
+      resources: ["pods", "pods/log", "pods/exec"]
+      verbs: ["create", "delete", "get", "list", "watch"]
+    - apiGroups: [""]
+      resources: ["namespaces"]
+      verbs: ["create", "get", "list"]
+
+# Pod Security
+podSecurityContext:
+  fsGroup: 1000
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  readOnlyRootFilesystem: false
+
+# Health checks
+healthCheck:
+  livenessProbe:
+    httpGet:
+      path: /health
+      port: http
+    initialDelaySeconds: 10
+    periodSeconds: 10
+  readinessProbe:
+    httpGet:
+      path: /health
+      port: http
+    initialDelaySeconds: 5
+    periodSeconds: 5
+
+# Monitoring
+monitoring:
+  enabled: false
+  prometheus:
+    enabled: false
+    serviceMonitor:
+      enabled: false
+  grafana:
+    enabled: false
+
+# Logging
+logging:
+  level: info
+  format: json

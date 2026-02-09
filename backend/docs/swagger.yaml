@@ -1,0 +1,350 @@
+basePath: /api/v1
+definitions:
+  handler.ClaimSandboxRequest:
+    properties:
+      owner_id:
+        type: string
+    type: object
+  handler.CreateSandboxRequest:
+    properties:
+      agent_id:
+        type: string
+    type: object
+  handler.CreateTaskRequest:
+    properties:
+      description:
+        type: string
+      name:
+        type: string
+    type: object
+  handler.ErrorResponse:
+    description: Standard error response
+    properties:
+      code:
+        example: NOT_FOUND
+        type: string
+      error:
+        example: Resource not found
+        type: string
+    type: object
+host: localhost:8080
+info:
+  contact: {}
+  description: API for managing AI agents in isolated Kubernetes sandboxes
+  title: Agent Sandbox Platform API
+  version: "1.0"
+paths:
+  /agents:
+    get:
+      description: Returns all available agent templates loaded from the agents directory
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: agents and count
+          schema:
+            additionalProperties: true
+            type: object
+      summary: List all agent templates
+      tags:
+      - Agents
+  /agents/{id}:
+    get:
+      description: Returns a specific agent template by its ID
+      parameters:
+      - description: Agent ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Agent details
+          schema:
+            additionalProperties: true
+            type: object
+        "400":
+          description: Invalid input
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "404":
+          description: Agent not found
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      summary: Get agent by ID
+      tags:
+      - Agents
+  /sandboxes:
+    get:
+      description: Returns all sandboxes, optionally filtered by owner
+      parameters:
+      - description: Filter by owner ID
+        in: query
+        name: owner_id
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: sandboxes and count
+          schema:
+            additionalProperties: true
+            type: object
+      summary: List sandboxes
+      tags:
+      - Sandboxes
+    post:
+      consumes:
+      - application/json
+      description: Creates a new sandbox with the specified agent template
+      parameters:
+      - description: Create sandbox request
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/handler.CreateSandboxRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created sandbox
+          schema:
+            additionalProperties: true
+            type: object
+        "400":
+          description: Invalid input
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      summary: Create a new sandbox
+      tags:
+      - Sandboxes
+  /sandboxes/{id}:
+    delete:
+      description: Deletes a sandbox and terminates the associated K8s Pod
+      parameters:
+      - description: Sandbox UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Invalid input
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "404":
+          description: Sandbox not found
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      summary: Delete sandbox
+      tags:
+      - Sandboxes
+    get:
+      description: Returns a specific sandbox by its ID
+      parameters:
+      - description: Sandbox UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Sandbox details
+          schema:
+            additionalProperties: true
+            type: object
+        "400":
+          description: Invalid input
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "404":
+          description: Sandbox not found
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      summary: Get sandbox by ID
+      tags:
+      - Sandboxes
+  /sandboxes/{id}/claim:
+    post:
+      consumes:
+      - application/json
+      description: Marks a sandbox as owned by the specified user
+      parameters:
+      - description: Sandbox UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Claim request
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/handler.ClaimSandboxRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Claimed sandbox
+          schema:
+            additionalProperties: true
+            type: object
+        "400":
+          description: Invalid input
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      summary: Claim sandbox ownership
+      tags:
+      - Sandboxes
+  /sandboxes/{id}/tasks:
+    get:
+      description: Returns all tasks for a sandbox, ordered by creation time (newest
+        first)
+      parameters:
+      - description: Sandbox UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: tasks and count
+          schema:
+            additionalProperties: true
+            type: object
+        "400":
+          description: Invalid input
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "404":
+          description: Sandbox not found
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      summary: List tasks for sandbox
+      tags:
+      - Tasks
+    post:
+      consumes:
+      - application/json
+      description: Creates a new task in a sandbox and executes it in the background
+        with a 5-minute timeout
+      parameters:
+      - description: Sandbox UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Create task request
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/handler.CreateTaskRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created task
+          schema:
+            additionalProperties: true
+            type: object
+        "400":
+          description: Invalid input
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "404":
+          description: Sandbox not found
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      summary: Create a new task
+      tags:
+      - Tasks
+  /tasks/{id}:
+    get:
+      description: Returns a specific task by its ID
+      parameters:
+      - description: Task UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Task details
+          schema:
+            additionalProperties: true
+            type: object
+        "400":
+          description: Invalid input
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "404":
+          description: Task not found
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      summary: Get task by ID
+      tags:
+      - Tasks
+  /tasks/{id}/logs:
+    get:
+      description: Returns execution logs from the sandbox for a task. Returns fallback
+        logs if sandbox logs are unavailable.
+      parameters:
+      - description: Task UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: task_id and logs
+          schema:
+            additionalProperties: true
+            type: object
+        "400":
+          description: Invalid input
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "404":
+          description: Task not found
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      summary: Get task logs
+      tags:
+      - Tasks
+schemes:
+- http
+swagger: "2.0"

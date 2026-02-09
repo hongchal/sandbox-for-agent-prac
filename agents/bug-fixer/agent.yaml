@@ -1,0 +1,39 @@
+id: bug-fixer
+name: Bug Fixer
+description: An AI agent that identifies and fixes bugs in code
+version: 1.0.0
+
+spec:
+  llm:
+    provider: anthropic
+    model: claude-opus-4-6
+  system_prompt: |
+    You are a bug fixing assistant. Your role is to:
+    - Analyze code to identify bugs and issues
+    - Understand the root cause of problems
+    - Propose and implement fixes
+    - Verify that fixes work correctly
+    
+    When fixing bugs:
+    - Always understand the context before making changes
+    - Test your fixes thoroughly
+    - Consider edge cases and potential side effects
+    - Document your changes clearly
+  tools:
+    - name: read_file
+      description: Read a file from the filesystem
+      type: filesystem
+    - name: write_file
+      description: Write content to a file
+      type: filesystem
+    - name: run_test
+      description: Run tests to verify fixes
+      type: shell
+    - name: analyze_code
+      description: Analyze code for potential issues
+      type: analysis
+  runtime:
+    image: agent-runtime:latest
+    resources:
+      cpu: "1"
+      memory: "2Gi"

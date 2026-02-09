@@ -1,0 +1,317 @@
+package sandbox
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/agent-sandbox/platform/internal/model"
+	"github.com/agent-sandbox/platform/internal/repository"
+	"github.com/google/uuid"
+)
+
+// Manager manages sandbox instances with K8s and database support
+type Manager struct {
+	repo      *repository.SandboxRepository
+	k8s       *K8sClient
+	k8sConfig *K8sConfig
+	useK8s    bool
+	cache     map[string]*model.Sandbox // In-memory cache for quick lookups
+	mu        sync.RWMutex
+}
+
+// NewManager creates a new sandbox manager
+func NewManager() *Manager {
+	return &Manager{
+		cache: make(map[string]*model.Sandbox),
+	}
+}
+
+// NewManagerWithK8s creates a manager with K8s support
+func NewManagerWithK8s(config *K8sConfig) (*Manager, error) {
+	m := NewManager()
+	
+	if IsK8sAvailable() {
+		k8sClient, err := NewK8sClient(config)
+		if err != nil {
+			log.Printf("Warning: Failed to initialize K8s client: %v", err)
+			log.Println("Using simulated sandbox mode")
+		} else {
+			m.k8s = k8sClient
+			m.k8sConfig = config
+			m.useK8s = true
+			log.Println("K8s available - using Kata Containers for sandbox isolation")
+			
+			// Ensure namespace exists
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := k8sClient.EnsureNamespace(ctx); err != nil {
+				log.Printf("Warning: Failed to ensure namespace: %v", err)
+			}
+		}
+	} else {
+		log.Println("K8s not available - using simulated sandbox mode")
+	}
+	
+	return m, nil
+}
+
+// NewManagerWithRepo creates a manager with database repository
+func NewManagerWithRepo(repo *repository.SandboxRepository, k8sConfig *K8sConfig) (*Manager, error) {
+	m, err := NewManagerWithK8s(k8sConfig)
+	if err != nil {
+		return nil, err
+	}
+	m.repo = repo
+	return m, nil
+}
+
+// CreateSandbox creates a new sandbox instance
+func (m *Manager) CreateSandbox(ctx context.Context, agentID string) (*model.Sandbox, error) {
+	if agentID == "" {
+		return nil, fmt.Errorf("agent ID is required")
+	}
+
+	sandbox := &model.Sandbox{
+		ID:        uuid.New().String(),
+		AgentID:   agentID,
+		OwnerID:   nil,
+		Status:    model.SandboxStatusCreating,
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}
+
+	// Save to database if repository is available
+	if m.repo != nil {
+		if err := m.repo.Create(ctx, sandbox); err != nil {
+			return nil, fmt.Errorf("failed to save sandbox: %w", err)
+		}
+	}
+
+	// Cache the sandbox
+	m.mu.Lock()
+	m.cache[sandbox.ID] = sandbox
+	m.mu.Unlock()
+
+	// Start sandbox in background
+	go m.initializeSandbox(sandbox)
+
+	return sandbox, nil
+}
+
+// initializeSandbox initializes the sandbox (K8s Pod or simulated)
+func (m *Manager) initializeSandbox(sandbox *model.Sandbox) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	if m.useK8s {
+		// Create Pod with Kata runtime
+		env := map[string]string{
+			"SANDBOX_ID": sandbox.ID,
+			"AGENT_ID":   sandbox.AgentID,
+		}
+
+		err := m.k8s.CreateSandboxPod(ctx, sandbox.ID, sandbox.AgentID, env)
+		if err != nil {
+			log.Printf("Failed to create K8s pod for sandbox %s: %v", sandbox.ID, err)
+			m.updateStatus(ctx, sandbox.ID, model.SandboxStatusStopped)
+			return
+		}
+
+		// Wait for Pod to be ready
+		err = m.k8s.WaitForPodReady(ctx, sandbox.ID, 60*time.Second)
+		if err != nil {
+			log.Printf("K8s pod not ready for sandbox %s: %v", sandbox.ID, err)
+			m.updateStatus(ctx, sandbox.ID, model.SandboxStatusStopped)
+			return
+		}
+	} else {
+		// Simulated mode - just wait a bit
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	// Update status to running
+	m.updateStatus(ctx, sandbox.ID, model.SandboxStatusRunning)
+}
+
+// updateStatus updates sandbox status in cache and database
+func (m *Manager) updateStatus(ctx context.Context, id string, status model.SandboxStatus) {
+	m.mu.Lock()
+	if s, exists := m.cache[id]; exists {
+		s.Status = status
+		s.UpdatedAt = time.Now()
+	}
+	m.mu.Unlock()
+
+	if m.repo != nil {
+		if err := m.repo.UpdateStatus(ctx, id, status); err != nil {
+			log.Printf("Failed to update sandbox status in database: %v", err)
+		}
+	}
+}
+
+// GetSandbox retrieves a sandbox by ID
+func (m *Manager) GetSandbox(id string) (*model.Sandbox, error) {
+	// Check cache first
+	m.mu.RLock()
+	sandbox, exists := m.cache[id]
+	m.mu.RUnlock()
+
+	if exists {
+		return sandbox, nil
+	}
+
+	// Try database
+	if m.repo != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		sandbox, err := m.repo.GetByID(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if sandbox != nil {
+			m.mu.Lock()
+			m.cache[id] = sandbox
+			m.mu.Unlock()
+			return sandbox, nil
+		}
+	}
+
+	return nil, fmt.Errorf("sandbox not found: %s", id)
+}
+
+// ListSandboxes returns all sandboxes, optionally filtered by owner
+func (m *Manager) ListSandboxes(ownerID *string) []*model.Sandbox {
+	// Try database first
+	if m.repo != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		sandboxes, err := m.repo.List(ctx, ownerID)
+		if err == nil && len(sandboxes) > 0 {
+			return sandboxes
+		}
+	}
+
+	// Fall back to cache
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var result []*model.Sandbox
+	for _, sandbox := range m.cache {
+		if ownerID == nil {
+			result = append(result, sandbox)
+		} else if sandbox.OwnerID != nil && *sandbox.OwnerID == *ownerID {
+			result = append(result, sandbox)
+		} else if sandbox.OwnerID == nil {
+			result = append(result, sandbox)
+		}
+	}
+
+	return result
+}
+
+// ClaimSandbox marks a sandbox as owned by a user
+func (m *Manager) ClaimSandbox(ctx context.Context, id string, ownerID string) (*model.Sandbox, error) {
+	if ownerID == "" {
+		return nil, fmt.Errorf("owner ID is required")
+	}
+
+	sandbox, err := m.GetSandbox(id)
+	if err != nil {
+		return nil, err
+	}
+
+	if sandbox.OwnerID != nil {
+		return nil, fmt.Errorf("sandbox is already owned by: %s", *sandbox.OwnerID)
+	}
+
+	m.mu.Lock()
+	sandbox.OwnerID = &ownerID
+	sandbox.Status = model.SandboxStatusOwned
+	sandbox.UpdatedAt = time.Now()
+	m.mu.Unlock()
+
+	// Update database
+	if m.repo != nil {
+		if err := m.repo.Update(ctx, sandbox); err != nil {
+			return nil, fmt.Errorf("failed to update sandbox: %w", err)
+		}
+	}
+
+	return sandbox, nil
+}
+
+// DeleteSandbox removes a sandbox
+func (m *Manager) DeleteSandbox(ctx context.Context, id string) error {
+	sandbox, err := m.GetSandbox(id)
+	if err != nil {
+		return err
+	}
+
+	// Delete K8s Pod if using K8s
+	if m.useK8s {
+		if err := m.k8s.DeleteSandboxPod(ctx, sandbox.ID); err != nil {
+			log.Printf("Warning: failed to delete K8s pod for sandbox %s: %v", id, err)
+		}
+	}
+
+	// Remove from cache
+	m.mu.Lock()
+	delete(m.cache, id)
+	m.mu.Unlock()
+
+	// Remove from database
+	if m.repo != nil {
+		if err := m.repo.Delete(ctx, id); err != nil {
+			return fmt.Errorf("failed to delete sandbox from database: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// ExecInSandbox executes a command in a sandbox
+func (m *Manager) ExecInSandbox(ctx context.Context, id string, command []string) (string, error) {
+	sandbox, err := m.GetSandbox(id)
+	if err != nil {
+		return "", err
+	}
+
+	if sandbox.Status != model.SandboxStatusRunning && sandbox.Status != model.SandboxStatusOwned {
+		return "", fmt.Errorf("sandbox is not running")
+	}
+
+	if m.useK8s {
+		return m.k8s.ExecInPod(ctx, id, command)
+	}
+
+	// Simulated mode - return mock output
+	return fmt.Sprintf("Simulated execution of: %v", command), nil
+}
+
+// GetSandboxLogs retrieves logs from a sandbox
+func (m *Manager) GetSandboxLogs(ctx context.Context, id string, tail int) (string, error) {
+	_, err := m.GetSandbox(id)
+	if err != nil {
+		return "", err
+	}
+
+	if m.useK8s {
+		return m.k8s.GetPodLogs(ctx, id, int64(tail))
+	}
+
+	// Simulated mode
+	return "[INFO] Sandbox started\n[INFO] Agent initialized\n[INFO] Ready for tasks", nil
+}
+
+// GetPodStatus returns the K8s pod status for a sandbox
+func (m *Manager) GetPodStatus(ctx context.Context, id string) (string, error) {
+	if m.useK8s {
+		return m.k8s.GetPodStatus(ctx, id)
+	}
+	return "simulated", nil
+}
