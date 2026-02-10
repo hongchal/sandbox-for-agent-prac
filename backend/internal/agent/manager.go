@@ -5,74 +5,54 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
-	"github.com/tmc/langchaingo/tools"
 
-	"github.com/agent-sandbox/platform/internal/billing"
 	"github.com/agent-sandbox/platform/internal/model"
 	"github.com/agent-sandbox/platform/internal/repository"
 	"github.com/agent-sandbox/platform/internal/sandbox"
 )
 
-// AgentSession wraps a conversation session with LLM and audit logging
+// AgentSession wraps a conversation session metadata.
+// With the agent-in-sandbox architecture, the ReAct loop runs inside the pod (agent-worker).
+// This struct holds session info needed for routing messages to the worker.
 type AgentSession struct {
-	trackedModel *billing.TrackedModel
-	sessionID    string
-	sandboxID    string
-	auditRepo    *repository.ConversationRepository
-	agentTools   []tools.Tool
-	systemPrompt string
+	sessionID     string
+	sandboxID     string
+	agentID       string
+	systemPrompt  string
+	toolNames     []string // Tool names configured for this agent
+	modelProvider string
+	modelName     string
+	apiKey        string // BYOK API key (in-memory only, not persisted)
+	currentTaskID string // Currently running task ID (empty if idle)
+	mu            sync.RWMutex
 }
 
-// Chat sends a message, saves audit logs, and returns the agent response
-func (s *AgentSession) Chat(ctx context.Context, message string) (string, error) {
-	// 1. Save user message to audit log
-	if err := s.auditRepo.SaveMessage(ctx, &model.ConversationMessage{
-		SessionID: s.sessionID, Role: "user", Content: message,
-	}); err != nil {
-		log.Printf("Warning: failed to save user message: %v", err)
-	}
-
-	// 2. Call LLM via TrackedModel (usage tracking happens inside)
-	response, err := s.trackedModel.Call(ctx, message)
-	if err != nil {
-		return "", err
-	}
-
-	// 3. Save assistant response to audit log
-	if err := s.auditRepo.SaveMessage(ctx, &model.ConversationMessage{
-		SessionID: s.sessionID, Role: "assistant", Content: response,
-	}); err != nil {
-		log.Printf("Warning: failed to save assistant message: %v", err)
-	}
-
-	return response, nil
-}
+// NOTE: ChatAsync has been removed. The ReAct loop now runs INSIDE the sandbox pod
+// via the agent-worker sidecar. Messages are sent to the worker via HTTP.
 
 // CreateSessionRequest contains parameters for creating a new session
 type CreateSessionRequest struct {
 	OwnerID      string
 	SandboxID    string
 	AgentID      string
-	SystemPrompt string
 	ModelRequest ModelRequest
 }
 
-// AgentManager manages agent session lifecycle and autonomous execution
+// AgentManager manages agent session lifecycle and delegates execution to agent-worker sidecars.
 type AgentManager struct {
-	registry     *Registry
-	sandboxMgr   *sandbox.Manager
-	toolsMap     map[string][]tools.Tool
-	auditRepo    *repository.ConversationRepository
-	billingRepo  *repository.BillingRepository
-	stepRepo     *repository.StepRepository
-	pricingCache *billing.PricingCache
-	sessions     map[string]*AgentSession
-	mu           sync.RWMutex
-	// Execute mode tracking
-	cancelFuncs map[string]context.CancelFunc // taskID → cancel
-	execMu      sync.Mutex
+	registry    *Registry
+	sandboxMgr  *sandbox.Manager
+	agentClient *sandbox.AgentClient // HTTP client for agent-worker sidecars
+	auditRepo   *repository.ConversationRepository
+	billingRepo *repository.BillingRepository
+	stepRepo    *repository.StepRepository
+	taskRepo    *repository.TaskRepository
+	sessions    map[string]*AgentSession
+	mu          sync.RWMutex
+	callbackURL string // URL for agent-worker to call back (e.g. "http://backend-svc:8080/internal")
 }
 
 // NewAgentManager creates a new agent manager
@@ -82,98 +62,52 @@ func NewAgentManager(
 	auditRepo *repository.ConversationRepository,
 	billingRepo *repository.BillingRepository,
 	stepRepo *repository.StepRepository,
-	pricingCache *billing.PricingCache,
+	taskRepo *repository.TaskRepository,
 ) *AgentManager {
-	mgr := &AgentManager{
-		registry:     registry,
-		sandboxMgr:   sandboxMgr,
-		toolsMap:     make(map[string][]tools.Tool),
-		auditRepo:    auditRepo,
-		billingRepo:  billingRepo,
-		stepRepo:     stepRepo,
-		pricingCache: pricingCache,
-		sessions:     make(map[string]*AgentSession),
-		cancelFuncs:  make(map[string]context.CancelFunc),
+	// Create agent client (may be nil if K8s is unavailable)
+	var agentClient *sandbox.AgentClient
+	if k8s := sandboxMgr.GetK8sClient(); k8s != nil {
+		agentClient = sandbox.NewAgentClient(k8s)
 	}
 
-	// Build tool map from registered agents
-	for _, agentModel := range registry.ListAgents() {
-		innerTools := CreateToolsFromSpec(agentModel.Spec.Tools)
-		mgr.toolsMap[agentModel.ID] = AdaptTools(innerTools)
+	return &AgentManager{
+		registry:    registry,
+		sandboxMgr:  sandboxMgr,
+		agentClient: agentClient,
+		auditRepo:   auditRepo,
+		billingRepo: billingRepo,
+		stepRepo:    stepRepo,
+		taskRepo:    taskRepo,
+		sessions:    make(map[string]*AgentSession),
+		callbackURL: "http://agent-sandbox-api.agent-sandbox.svc:8080/internal",
 	}
-
-	return mgr
 }
 
-// CreateToolsFromSpec creates tool instances from agent spec tool definitions
-func CreateToolsFromSpec(toolSpecs []model.Tool) []Tool {
-	var result []Tool
-	workDir := "/workspace"
-
-	for _, spec := range toolSpecs {
-		switch spec.Name {
-		case "read_file":
-			result = append(result, NewFileReadTool(workDir))
-		case "write_file":
-			result = append(result, NewFileWriteTool(workDir))
-		case "shell":
-			result = append(result, NewShellTool(workDir, nil))
-		case "list_files":
-			result = append(result, NewListFilesTool(workDir))
-		case "search":
-			result = append(result, NewSearchTool(workDir))
-		case "git":
-			result = append(result, NewGitTool(workDir))
-		case "web_browse":
-			result = append(result, NewWebBrowseTool())
-		case "python_exec":
-			result = append(result, NewPythonExecTool(workDir))
-		default:
-			log.Printf("unknown tool: %s, skipping", spec.Name)
-		}
-	}
-	return result
-}
-
-// CreateSession creates a new agent session with the user's own API key (BYOK)
+// CreateSession creates a new agent session.
+// With the agent-in-sandbox architecture, we store session metadata here
+// and delegate execution to the agent-worker sidecar in the sandbox pod.
 func (m *AgentManager) CreateSession(ctx context.Context, req CreateSessionRequest) (*model.ConversationSession, error) {
 	sessionID := uuid.New().String()
 
-	// 1. Create LLM model (BYOK - user must have registered a key)
-	llmModel, err := CreateModel(req.ModelRequest)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create LLM model: %w", err)
+	// 1. Validate API key (still BYOK)
+	if req.ModelRequest.APIKey == "" {
+		return nil, fmt.Errorf("API key is required")
 	}
 
-	// 2. Get pricing info for usage tracking (from cache)
-	pricing, err := m.pricingCache.GetPricing(req.ModelRequest.Provider, req.ModelRequest.ModelName)
-	if err != nil {
-		log.Printf("Warning: pricing not found for %s/%s: %v", req.ModelRequest.Provider, req.ModelRequest.ModelName, err)
-		pricing = &model.ModelPricing{
-			Provider:  req.ModelRequest.Provider,
-			ModelName: req.ModelRequest.ModelName,
+	// 2. Load agent definition from registry (tools, prompt, etc.)
+	var systemPrompt string
+	var toolNames []string
+	if agentDef, err := m.registry.GetAgent(req.AgentID); err == nil && agentDef != nil {
+		systemPrompt = agentDef.Spec.SystemPrompt // prompt.md에서 로드된 내용
+		for _, t := range agentDef.Spec.Tools {
+			toolNames = append(toolNames, t.Name)
 		}
 	}
-
-	// 3. Wrap with TrackedModel (audit tracking only)
-	tracked := billing.NewTrackedModel(llmModel, billing.TrackedModelOpts{
-		OwnerID:     req.OwnerID,
-		SandboxID:   req.SandboxID,
-		SessionID:   sessionID,
-		BillingRepo: m.billingRepo,
-		Pricing:     pricing,
-	})
-
-	// 4. Determine system prompt
-	systemPrompt := req.SystemPrompt
-	if systemPrompt == "" {
-		agentDef, err := m.registry.GetAgent(req.AgentID)
-		if err == nil && agentDef != nil {
-			systemPrompt = agentDef.Spec.SystemPrompt
-		}
+	if len(toolNames) == 0 {
+		toolNames = []string{"shell", "read_file", "write_file", "list_files", "search", "git"}
 	}
 
-	// 5. Create DB session record
+	// 4. Create DB session record
 	session := &model.ConversationSession{
 		ID:            sessionID,
 		SandboxID:     req.SandboxID,
@@ -187,47 +121,134 @@ func (m *AgentManager) CreateSession(ctx context.Context, req CreateSessionReque
 		return nil, fmt.Errorf("failed to create session record: %w", err)
 	}
 
-	// 6. Create and cache AgentSession
-	agentTools := m.toolsMap[req.AgentID]
+	// 5. Create and cache AgentSession (metadata only - no LLM or tools here)
 	agentSession := &AgentSession{
-		trackedModel: tracked,
-		sessionID:    sessionID,
-		sandboxID:    req.SandboxID,
-		auditRepo:    m.auditRepo,
-		agentTools:   agentTools,
-		systemPrompt: systemPrompt,
+		sessionID:     sessionID,
+		sandboxID:     req.SandboxID,
+		agentID:       req.AgentID,
+		systemPrompt:  systemPrompt,
+		toolNames:     toolNames,
+		modelProvider: req.ModelRequest.Provider,
+		modelName:     req.ModelRequest.ModelName,
+		apiKey:        req.ModelRequest.APIKey,
 	}
 
 	m.mu.Lock()
 	m.sessions[sessionID] = agentSession
 	m.mu.Unlock()
 
+	log.Printf("Session %s: created for sandbox %s (model: %s/%s, tools: %v)",
+		sessionID, req.SandboxID, req.ModelRequest.Provider, req.ModelRequest.ModelName, toolNames)
+
 	return session, nil
 }
 
-// SendMessage sends a message to a session and returns the agent response
-func (m *AgentManager) SendMessage(ctx context.Context, sessionID, content string) (*model.ConversationMessage, error) {
+// SendMessageAsync sends a message to the agent-worker sidecar in the sandbox pod.
+// Returns the task ID immediately so the caller can poll for progress.
+func (m *AgentManager) SendMessageAsync(ctx context.Context, sessionID, content string) (string, error) {
 	m.mu.RLock()
 	session, ok := m.sessions[sessionID]
 	m.mu.RUnlock()
 
 	if !ok {
-		return nil, fmt.Errorf("session not found: %s", sessionID)
+		return "", fmt.Errorf("session not found: %s", sessionID)
 	}
 
-	response, err := session.Chat(ctx, content)
-	if err != nil {
-		return nil, err
+	// Check if session is already processing
+	session.mu.RLock()
+	busy := session.currentTaskID != ""
+	session.mu.RUnlock()
+	if busy {
+		return "", fmt.Errorf("session is already processing a message")
 	}
 
-	// Fetch the most recent assistant message from DB (includes token/cost info)
-	messages, err := m.auditRepo.GetRecentMessages(ctx, sessionID, 1)
-	if err != nil || len(messages) == 0 {
-		return &model.ConversationMessage{
-			SessionID: sessionID, Role: "assistant", Content: response,
-		}, nil
+	if m.agentClient == nil {
+		return "", fmt.Errorf("agent client not available (K8s not connected)")
 	}
-	return messages[0], nil
+
+	// 1. Save user message immediately (visible in chat right away)
+	if err := m.auditRepo.SaveMessage(ctx, &model.ConversationMessage{
+		SessionID: sessionID, Role: "user", Content: content,
+	}); err != nil {
+		log.Printf("Warning: failed to save user message: %v", err)
+	}
+
+	// 2. Create task record in DB
+	taskID := uuid.New().String()
+	now := time.Now()
+
+	session.mu.Lock()
+	session.currentTaskID = taskID
+	session.mu.Unlock()
+
+	if m.taskRepo != nil {
+		task := &model.Task{
+			ID:          taskID,
+			SandboxID:   session.sandboxID,
+			AgentID:     session.agentID,
+			Name:        fmt.Sprintf("chat-%s", taskID[:8]),
+			Description: content,
+			Status:      model.TaskStatusRunning,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		if err := m.taskRepo.Create(ctx, task); err != nil {
+			log.Printf("Warning: failed to create task record: %v", err)
+		}
+	}
+
+	// 3. Build conversation history for context
+	var history []sandbox.HistoryMsg
+	messages, err := m.auditRepo.GetMessages(ctx, sessionID)
+	if err == nil {
+		for _, msg := range messages {
+			// Skip the current user message (already included in chat request)
+			if msg.Content == content && msg.Role == "user" {
+				continue
+			}
+			history = append(history, sandbox.HistoryMsg{
+				Role:    msg.Role,
+				Content: msg.Content,
+			})
+		}
+	}
+
+	// 4. Send to agent-worker via HTTP
+	chatReq := sandbox.AgentChatRequest{
+		TaskID:    taskID,
+		SessionID: sessionID,
+		Message:   content,
+		History:   history,
+		Config: sandbox.AgentChatConfig{
+			Provider:     session.modelProvider,
+			Model:        session.modelName,
+			APIKey:       session.apiKey,
+			SystemPrompt: session.systemPrompt,
+			MaxSteps:     30,
+			MaxTokens:    8192,
+			ToolNames:    session.toolNames,
+		},
+		CallbackURL: m.callbackURL,
+	}
+
+	if err := m.agentClient.SendChat(ctx, session.sandboxID, chatReq); err != nil {
+		// Reset task state on failure
+		session.mu.Lock()
+		session.currentTaskID = ""
+		session.mu.Unlock()
+
+		if m.taskRepo != nil {
+			_ = m.taskRepo.UpdateStatus(ctx, taskID, model.TaskStatusFailed, map[string]interface{}{
+				"error": err.Error(),
+			})
+		}
+		return "", fmt.Errorf("failed to send message to agent-worker: %w", err)
+	}
+
+	log.Printf("[SendMessageAsync] sent to agent-worker: sessionID=%s sandboxID=%s taskID=%s",
+		sessionID, session.sandboxID, taskID)
+
+	return taskID, nil
 }
 
 // GetSession retrieves a session by ID
@@ -238,6 +259,85 @@ func (m *AgentManager) GetSession(sessionID string) (*AgentSession, bool) {
 	return s, ok
 }
 
+// GetSessionStatus returns the current processing status of a session.
+// It checks local state first, then optionally queries the agent-worker.
+func (m *AgentManager) GetSessionStatus(sessionID string) (processing bool, taskID string) {
+	m.mu.RLock()
+	session, ok := m.sessions[sessionID]
+	m.mu.RUnlock()
+
+	if !ok {
+		return false, ""
+	}
+
+	session.mu.RLock()
+	localTaskID := session.currentTaskID
+	sandboxID := session.sandboxID
+	session.mu.RUnlock()
+
+	if localTaskID != "" {
+		// Verify with agent-worker if possible
+		if m.agentClient != nil {
+			status, err := m.agentClient.GetStatus(context.Background(), sandboxID)
+			if err == nil && status.Status == "idle" {
+				// Agent-worker is done but we haven't received the callback yet
+				// Keep reporting as processing - callback will clean up
+				return true, localTaskID
+			}
+		}
+		return true, localTaskID
+	}
+	return false, ""
+}
+
+// ClearTaskID clears the current task ID for a session (called when completion callback arrives)
+func (m *AgentManager) ClearTaskID(sessionID string) {
+	m.mu.RLock()
+	session, ok := m.sessions[sessionID]
+	m.mu.RUnlock()
+	if ok {
+		session.mu.Lock()
+		session.currentTaskID = ""
+		session.mu.Unlock()
+	}
+}
+
+// GetSessionTools returns the list of tool names for a session
+func (m *AgentManager) GetSessionTools(sessionID string) ([]map[string]string, bool) {
+	m.mu.RLock()
+	session, ok := m.sessions[sessionID]
+	m.mu.RUnlock()
+
+	if !ok {
+		return nil, false
+	}
+
+	// Tool descriptions for display purposes
+	toolDescs := map[string]string{
+		"shell":       "Execute shell commands",
+		"read_file":   "Read file contents",
+		"write_file":  "Write content to a file",
+		"list_files":  "List files in a directory",
+		"search":      "Search for text patterns in files",
+		"git":         "Execute git commands",
+		"web_browse":  "Fetch content from a URL",
+		"python_exec": "Execute Python code",
+	}
+
+	tools := make([]map[string]string, 0, len(session.toolNames))
+	for _, name := range session.toolNames {
+		desc := toolDescs[name]
+		if desc == "" {
+			desc = name
+		}
+		tools = append(tools, map[string]string{
+			"name":        name,
+			"description": desc,
+		})
+	}
+	return tools, true
+}
+
 // CloseSession closes a session and removes it from cache
 func (m *AgentManager) CloseSession(ctx context.Context, sessionID string) error {
 	m.mu.Lock()
@@ -246,77 +346,82 @@ func (m *AgentManager) CloseSession(ctx context.Context, sessionID string) error
 	return m.auditRepo.UpdateSessionStatus(ctx, sessionID, model.SessionStatusClosed)
 }
 
-// ExecuteTask starts autonomous execution of a task in the background
-func (m *AgentManager) ExecuteTask(ctx context.Context, sessionID, sandboxID, agentID, taskID, taskDescription string, trackedModel billing.TrackedModel) error {
-	m.execMu.Lock()
-	// Check if session already has a running execution
-	if _, exists := m.cancelFuncs[taskID]; exists {
-		m.execMu.Unlock()
-		return fmt.Errorf("task already running: %s", taskID)
+// ExecuteTask starts autonomous execution by sending the task to the agent-worker sidecar.
+func (m *AgentManager) ExecuteTask(ctx context.Context, sessionID, sandboxID, agentID, taskID, taskDescription string) error {
+	if m.agentClient == nil {
+		return fmt.Errorf("agent client not available")
 	}
 
-	execCtx, cancel := context.WithCancel(context.Background())
-	m.cancelFuncs[taskID] = cancel
-	m.execMu.Unlock()
+	// Get session for config
+	m.mu.RLock()
+	session, ok := m.sessions[sessionID]
+	m.mu.RUnlock()
 
-	// Get agent system prompt
-	systemPrompt := "You are a helpful AI agent. Use the available tools to complete the user's task."
-	if agentDef, err := m.registry.GetAgent(agentID); err == nil && agentDef != nil {
-		systemPrompt = agentDef.Spec.SystemPrompt
-	}
-
-	// Create sandbox-bound tools
+	var apiKey, systemPrompt, provider, modelName string
 	var toolNames []string
-	if agentDef, err := m.registry.GetAgent(agentID); err == nil && agentDef != nil {
-		for _, t := range agentDef.Spec.Tools {
-			toolNames = append(toolNames, t.Name)
+
+	if ok {
+		apiKey = session.apiKey
+		systemPrompt = session.systemPrompt
+		provider = session.modelProvider
+		modelName = session.modelName
+		toolNames = session.toolNames
+	} else {
+		// Fallback
+		systemPrompt = "You are a helpful AI agent."
+		if agentDef, err := m.registry.GetAgent(agentID); err == nil && agentDef != nil {
+			systemPrompt = agentDef.Spec.SystemPrompt
+			for _, t := range agentDef.Spec.Tools {
+				toolNames = append(toolNames, t.Name)
+			}
 		}
 	}
-	if len(toolNames) == 0 {
-		toolNames = []string{"shell", "read_file", "write_file", "list_files", "search", "git"}
+
+	chatReq := sandbox.AgentChatRequest{
+		TaskID:    taskID,
+		SessionID: sessionID,
+		Message:   taskDescription,
+		Config: sandbox.AgentChatConfig{
+			Provider:     provider,
+			Model:        modelName,
+			APIKey:       apiKey,
+			SystemPrompt: systemPrompt,
+			MaxSteps:     50,
+			MaxTokens:    8192,
+			ToolNames:    toolNames,
+		},
+		CallbackURL: m.callbackURL,
 	}
-	sandboxTools := CreateSandboxToolSet(sandboxID, m.sandboxMgr, toolNames)
 
-	// Create executor
-	executor := NewAgentExecutor(AgentExecutorOpts{
-		LLM:          &trackedModel,
-		Tools:        sandboxTools,
-		MaxSteps:     50,
-		StepRepo:     m.stepRepo,
-		TaskID:       taskID,
-		SessionID:    &sessionID,
-		SystemPrompt: systemPrompt,
-	})
-
-	// Run in background
-	go func() {
-		defer func() {
-			m.execMu.Lock()
-			delete(m.cancelFuncs, taskID)
-			m.execMu.Unlock()
-		}()
-
-		result, err := executor.Run(execCtx, taskDescription)
-		if err != nil {
-			log.Printf("Task %s execution failed: %v", taskID, err)
-		} else {
-			log.Printf("Task %s completed: status=%s, steps=%d", taskID, result.Status, result.Steps)
-		}
-	}()
-
-	return nil
+	return m.agentClient.SendChat(ctx, sandboxID, chatReq)
 }
 
-// StopExecution stops a running task execution
+// StopExecution stops a running task by sending stop to the agent-worker sidecar.
 func (m *AgentManager) StopExecution(taskID string) error {
-	m.execMu.Lock()
-	cancel, ok := m.cancelFuncs[taskID]
-	m.execMu.Unlock()
-	if !ok {
+	// Find the session that owns this task
+	m.mu.RLock()
+	var sandboxID string
+	for _, session := range m.sessions {
+		session.mu.RLock()
+		if session.currentTaskID == taskID {
+			sandboxID = session.sandboxID
+		}
+		session.mu.RUnlock()
+		if sandboxID != "" {
+			break
+		}
+	}
+	m.mu.RUnlock()
+
+	if sandboxID == "" {
 		return fmt.Errorf("no running execution for task: %s", taskID)
 	}
-	cancel()
-	return nil
+
+	if m.agentClient == nil {
+		return fmt.Errorf("agent client not available")
+	}
+
+	return m.agentClient.Stop(context.Background(), sandboxID)
 }
 
 // GetStepRepo returns the step repository for direct access

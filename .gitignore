@@ -4,6 +4,8 @@ vendor/
 
 # Build outputs
 backend/bin/
+backend/api-server
+backend/agent-worker
 frontend/dist/
 *.exe
 *.dll

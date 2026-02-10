@@ -76,6 +76,30 @@ Create the name of the service account to use
 {{- end }}
 
 {{/*
+Build image reference with optional registry prefix.
+Usage: {{ include "agent-sandbox.image" (dict "registry" .Values.global.registry "repository" .Values.apiServer.image.repository "tag" .Values.apiServer.image.tag) }}
+Result: "ghcr.io/thakicloud/agent-sandbox-api:latest" or "agent-sandbox/api-server:latest"
+*/}}
+{{- define "agent-sandbox.image" -}}
+{{- if .registry -}}
+{{- printf "%s/%s:%s" .registry .repository .tag -}}
+{{- else -}}
+{{- printf "%s:%s" .repository .tag -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Build sandbox image reference (used by Go code, passed as env var).
+*/}}
+{{- define "agent-sandbox.sandboxImage" -}}
+{{- if .Values.global.registry -}}
+{{- printf "%s/%s:%s" .Values.global.registry .Values.sandbox.defaultImage .Values.sandbox.defaultImageTag -}}
+{{- else -}}
+{{- printf "%s:%s" .Values.sandbox.defaultImage .Values.sandbox.defaultImageTag -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Database DSN
 */}}
 {{- define "agent-sandbox.databaseDSN" -}}

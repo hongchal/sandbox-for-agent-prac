@@ -194,6 +194,16 @@ func (r *BillingRepository) GetUsageSummary(ctx context.Context, ownerID string,
 	return
 }
 
+// GetSandboxUsageSummary returns usage summary for a specific sandbox within a time range
+func (r *BillingRepository) GetSandboxUsageSummary(ctx context.Context, sandboxID string, from, to time.Time) (totalCost float64, totalInputTokens, totalOutputTokens int, err error) {
+	query := `
+		SELECT COALESCE(SUM(cost), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
+		FROM usage_records WHERE sandbox_id = $1 AND created_at >= $2 AND created_at < $3
+	`
+	err = r.db.QueryRowContext(ctx, query, sandboxID, from, to).Scan(&totalCost, &totalInputTokens, &totalOutputTokens)
+	return
+}
+
 // --- Usage Limits ---
 
 // CheckLimit checks if usage limit is exceeded (uses SELECT FOR UPDATE for concurrency safety)

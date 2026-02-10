@@ -1,0 +1,45 @@
+# =============================================================================
+# agent-worker Docker Image
+# =============================================================================
+# Multi-stage build:
+#   Stage 1: Go builder - compiles agent-worker binary
+#   Stage 2: Runtime - extends agent-runtime with the worker binary
+#
+# The agent-worker runs INSIDE the sandbox pod as a sidecar container.
+# It needs the same tools as the runtime (python, node, git, etc.)
+# because it executes commands locally via os/exec.
+# =============================================================================
+
+# Stage 1: Build the Go binary
+FROM golang:1.25-alpine AS builder
+
+WORKDIR /app
+
+RUN apk add --no-cache git
+
+COPY backend/go.mod backend/go.sum ./
+RUN go mod download
+
+COPY backend/ .
+
+RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o agent-worker ./cmd/agent-worker
+
+# Stage 2: Runtime image with agent-worker binary
+FROM agent-runtime:latest
+
+# Copy the agent-worker binary
+COPY --from=builder /app/agent-worker /usr/local/bin/agent-worker
+
+# Environment defaults
+ENV AGENT_WORKER_PORT=9090
+ENV AGENT_WORKER_WORKDIR=/workspace
+
+# Expose agent-worker HTTP port
+EXPOSE 9090
+
+# Health check
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+    CMD wget --no-verbose --tries=1 --spider http://localhost:9090/health || exit 1
+
+# Run agent-worker instead of sleep infinity
+CMD ["agent-worker"]

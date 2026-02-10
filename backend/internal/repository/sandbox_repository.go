@@ -21,14 +21,17 @@ func NewSandboxRepository(db *sql.DB) *SandboxRepository {
 // Create inserts a new sandbox into the database
 func (r *SandboxRepository) Create(ctx context.Context, sandbox *model.Sandbox) error {
 	query := `
-		INSERT INTO sandboxes (id, agent_id, owner_id, status, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO sandboxes (id, agent_id, owner_id, status, cpu_limit, memory_limit, storage_limit, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 	`
 	_, err := r.db.ExecContext(ctx, query,
 		sandbox.ID,
 		sandbox.AgentID,
 		sandbox.OwnerID,
 		sandbox.Status,
+		sandbox.CPULimit,
+		sandbox.MemoryLimit,
+		sandbox.StorageLimit,
 		sandbox.CreatedAt,
 		sandbox.UpdatedAt,
 	)
@@ -38,7 +41,7 @@ func (r *SandboxRepository) Create(ctx context.Context, sandbox *model.Sandbox) 
 // GetByID retrieves a sandbox by its ID
 func (r *SandboxRepository) GetByID(ctx context.Context, id string) (*model.Sandbox, error) {
 	query := `
-		SELECT id, agent_id, owner_id, status, created_at, updated_at
+		SELECT id, agent_id, owner_id, status, cpu_limit, memory_limit, storage_limit, created_at, updated_at
 		FROM sandboxes
 		WHERE id = $1
 	`
@@ -48,6 +51,9 @@ func (r *SandboxRepository) GetByID(ctx context.Context, id string) (*model.Sand
 		&sandbox.AgentID,
 		&sandbox.OwnerID,
 		&sandbox.Status,
+		&sandbox.CPULimit,
+		&sandbox.MemoryLimit,
+		&sandbox.StorageLimit,
 		&sandbox.CreatedAt,
 		&sandbox.UpdatedAt,
 	)
@@ -67,7 +73,7 @@ func (r *SandboxRepository) List(ctx context.Context, ownerID *string) ([]*model
 
 	if ownerID != nil {
 		query = `
-			SELECT id, agent_id, owner_id, status, created_at, updated_at
+			SELECT id, agent_id, owner_id, status, cpu_limit, memory_limit, storage_limit, created_at, updated_at
 			FROM sandboxes
 			WHERE owner_id = $1 OR owner_id IS NULL
 			ORDER BY created_at DESC
@@ -75,7 +81,7 @@ func (r *SandboxRepository) List(ctx context.Context, ownerID *string) ([]*model
 		args = append(args, *ownerID)
 	} else {
 		query = `
-			SELECT id, agent_id, owner_id, status, created_at, updated_at
+			SELECT id, agent_id, owner_id, status, cpu_limit, memory_limit, storage_limit, created_at, updated_at
 			FROM sandboxes
 			ORDER BY created_at DESC
 		`
@@ -95,6 +101,9 @@ func (r *SandboxRepository) List(ctx context.Context, ownerID *string) ([]*model
 			&sandbox.AgentID,
 			&sandbox.OwnerID,
 			&sandbox.Status,
+			&sandbox.CPULimit,
+			&sandbox.MemoryLimit,
+			&sandbox.StorageLimit,
 			&sandbox.CreatedAt,
 			&sandbox.UpdatedAt,
 		)

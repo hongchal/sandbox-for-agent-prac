@@ -129,6 +129,29 @@ func (r *ConversationRepository) GetRecentMessages(ctx context.Context, sessionI
 	return r.scanMessages(ctx, query, sessionID, limit)
 }
 
+// GetSessionSummary retrieves the conversation summary for a session
+func (r *ConversationRepository) GetSessionSummary(ctx context.Context, sessionID string) (string, error) {
+	var summary sql.NullString
+	err := r.db.QueryRowContext(ctx, `SELECT summary FROM conversation_sessions WHERE id = $1`, sessionID).Scan(&summary)
+	if err != nil {
+		return "", err
+	}
+	return summary.String, nil
+}
+
+// SaveSessionSummary saves the conversation summary for a session
+func (r *ConversationRepository) SaveSessionSummary(ctx context.Context, sessionID, summary string) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE conversation_sessions SET summary = $2, updated_at = $3 WHERE id = $1`, sessionID, summary, time.Now())
+	return err
+}
+
+// CountMessages returns the total number of messages for a session
+func (r *ConversationRepository) CountMessages(ctx context.Context, sessionID string) (int, error) {
+	var count int
+	err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM conversation_messages WHERE session_id = $1`, sessionID).Scan(&count)
+	return count, err
+}
+
 func (r *ConversationRepository) scanMessages(ctx context.Context, query string, args ...interface{}) ([]*model.ConversationMessage, error) {
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {

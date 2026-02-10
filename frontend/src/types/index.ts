@@ -39,6 +39,9 @@ export interface Sandbox {
   agent_id: string;
   owner_id: string | null;
   status: 'creating' | 'running' | 'stopped' | 'owned';
+  cpu_limit: string;
+  memory_limit: string;
+  storage_limit: string;
   created_at: string;
   updated_at: string;
 }
@@ -134,7 +137,7 @@ export interface ExecutionStep {
   id: string;
   task_id: string;
   step_number: number;
-  step_type: 'thought' | 'action' | 'observation' | 'error' | 'finish' | 'interrupted';
+  step_type: 'thought' | 'thinking' | 'action' | 'observation' | 'error' | 'finish' | 'interrupted';
   tool_name?: string;
   tool_input?: string;
   tool_output?: string;

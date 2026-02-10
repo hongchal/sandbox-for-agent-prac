@@ -1,16 +1,27 @@
-# Agent Sandbox Platform Configuration
-# This file contains all configurable values for the platform
+# =============================================================================
+# Agent Sandbox Platform - Production Configuration (values.yaml)
+# =============================================================================
+# This is the BASE configuration for production.
+# For local development, use: values-local.yaml (override)
+# Usage:
+#   Production: helm upgrade --install ... -f values.yaml
+#   Local:      helm upgrade --install ... -f values.yaml -f values-local.yaml
+# =============================================================================
 
 # Global settings
 global:
   namespace: agent-sandbox
-  environment: development
+  environment: production
+  # Container registry prefix (empty string = local images)
+  registry: ghcr.io/thakicloud
+  imagePullSecrets:
+    - name: ghcr-secret
 
 # API Server configuration
 apiServer:
   replicaCount: 1
   image:
-    repository: agent-sandbox/api-server
+    repository: agent-sandbox-api
     tag: latest
     pullPolicy: IfNotPresent
   service:
@@ -30,7 +41,7 @@ apiServer:
 frontend:
   replicaCount: 1
   image:
-    repository: agent-sandbox/frontend
+    repository: agent-sandbox-frontend
     tag: latest
     pullPolicy: IfNotPresent
   service:
@@ -44,21 +55,18 @@ frontend:
       cpu: "50m"
       memory: "64Mi"
 
-# Database configuration
+# Database configuration (K8s internal PostgreSQL - private cloud)
 database:
-  # Use external database (recommended for production)
   external: false
-  host: ""
   port: 5432
   name: agent_sandbox
   user: postgres
-  password: postgres
-  # Internal PostgreSQL (for development)
+  password: ""   # Set via secrets
   internal:
     enabled: true
     image:
       repository: postgres
-      tag: "15-alpine"
+      tag: "16-alpine"
     persistence:
       enabled: true
       size: 10Gi
@@ -71,14 +79,19 @@ database:
         cpu: "100m"
         memory: "128Mi"
 
-# Sandbox configuration - Kata Containers
+# Sandbox configuration
 sandbox:
-  # Runtime class for Kata Containers
+  # Runtime class for sandbox pods
+  # "kata" = Kata Containers (MicroVM isolation) for production
   runtimeClass: kata
   # Namespace for sandbox pods
   namespace: agent-sandbox-workloads
-  # Default agent runtime image
-  defaultImage: ghcr.io/agent-sandbox/agent-runtime:latest
+  # Agent runtime image (without registry prefix - added by template)
+  defaultImage: agent-sandbox-runtime
+  defaultImageTag: latest
+  # Agent worker sidecar image
+  agentWorkerImage: agent-sandbox-worker
+  agentWorkerImageTag: latest
   # Resource limits for sandbox pods
   resources:
     limits:
@@ -94,6 +107,14 @@ sandbox:
   # Maximum concurrent sandboxes
   maxConcurrent: 10
 
+# Network Policy for sandbox pods
+networkPolicy:
+  enabled: true
+  # Allow NodePort web preview access
+  allowWebPreview: true
+  # Extra egress rules (e.g., for package registries)
+  extraEgressRules: []
+
 # Agent templates configuration
 agents:
   # Directory to load agent templates from
@@ -105,8 +126,6 @@ agents:
 
 # LLM Configuration (set via secrets)
 llm:
-  # Provider configurations are set via environment variables/secrets
-  # ANTHROPIC_API_KEY, OPENAI_API_KEY, etc.
   providers:
     - name: anthropic
       models:
@@ -125,7 +144,7 @@ persistence:
   size: 10Gi
   storageClass: ""
 
-# Ingress configuration (Nginx - OrbStack built-in)
+# Ingress configuration
 ingress:
   enabled: true
   className: nginx
@@ -142,11 +161,13 @@ serviceAccount:
 # RBAC configuration
 rbac:
   create: true
-  # Permissions needed to create sandbox pods
   rules:
     - apiGroups: [""]
       resources: ["pods", "pods/log", "pods/exec"]
-      verbs: ["create", "delete", "get", "list", "watch"]
+      verbs: ["create", "delete", "get", "list", "watch", "update", "patch"]
+    - apiGroups: [""]
+      resources: ["services"]
+      verbs: ["create", "delete", "get", "list"]
     - apiGroups: [""]
       resources: ["namespaces"]
       verbs: ["create", "get", "list"]

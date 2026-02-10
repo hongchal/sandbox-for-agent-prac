@@ -38,8 +38,10 @@ dev-k8s: ## Full local K8s deploy via OrbStack: build → secrets → deploy →
 	@kubectl config use-context $(K8S_CONTEXT)
 	@echo ""
 	@echo "[2/4] Building Docker images..."
-	@docker build -t agent-sandbox/api-server:latest -f backend/Dockerfile backend/
+	@docker build -t agent-sandbox/api-server:latest -f backend/Dockerfile .
 	@docker build -t agent-sandbox/frontend:latest -f frontend/Dockerfile frontend/
+	@docker build -t agent-runtime:latest runtime/
+	@docker build -t agent-worker:latest -f runtime/Dockerfile.agent-worker .
 	@echo ""
 	@echo "[3/4] Creating namespace & secrets (managed outside Helm)..."
 	@kubectl create namespace $(HELM_NAMESPACE) 2>/dev/null || true
@@ -48,11 +50,12 @@ dev-k8s: ## Full local K8s deploy via OrbStack: build → secrets → deploy →
 		--namespace $(HELM_NAMESPACE) \
 		--dry-run=client -o yaml | kubectl apply -f -
 	@echo ""
-	@echo "[4/4] Deploying with Helm (secrets excluded)..."
+	@echo "[4/4] Deploying with Helm (base + local overrides)..."
 	@helm upgrade --install $(HELM_RELEASE) ./helm/agent-sandbox \
 		--namespace $(HELM_NAMESPACE) \
 		--create-namespace \
-		--values ./helm/agent-sandbox/values.yaml
+		--values ./helm/agent-sandbox/values.yaml \
+		--values ./helm/agent-sandbox/values-local.yaml
 	@echo ""
 	@echo "=========================================="
 	@echo " Deploy complete! Checking status..."
@@ -76,9 +79,14 @@ build-backend: ## Build backend
 build-frontend: ## Build frontend
 	cd frontend && npm run build
 
+build-agent-worker: ## Build agent-worker binary
+	cd backend && go build -o bin/agent-worker ./cmd/agent-worker
+
 build-images: ## Build Docker images
-	docker build -t agent-sandbox/api-server:latest -f backend/Dockerfile backend/
+	docker build -t agent-sandbox/api-server:latest -f backend/Dockerfile .
 	docker build -t agent-sandbox/frontend:latest -f frontend/Dockerfile frontend/
+	docker build -t agent-runtime:latest runtime/
+	docker build -t agent-worker:latest -f runtime/Dockerfile.agent-worker .
 
 # =============================================================================
 # Swagger
@@ -113,7 +121,7 @@ lint: ## Run linters
 
 setup-hooks: ## Setup git hooks and pre-commit
 	@echo "Setting up git hooks..."
-	@git config core.hooksPath .githooks
+	@git config --unset-all core.hooksPath 2>/dev/null || true
 	@if command -v pre-commit &> /dev/null; then \
 		pre-commit install; \
 		pre-commit install --hook-type commit-msg; \
@@ -121,7 +129,8 @@ setup-hooks: ## Setup git hooks and pre-commit
 		echo "pre-commit hooks installed"; \
 	else \
 		echo "pre-commit not found. Install: pip install pre-commit"; \
-		echo "Using .githooks directory directly"; \
+		git config core.hooksPath .githooks; \
+		echo "Using .githooks directory as fallback"; \
 	fi
 	@echo "Done! Git hooks are active."
 

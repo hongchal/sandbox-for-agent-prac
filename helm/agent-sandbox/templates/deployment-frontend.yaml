@@ -15,9 +15,13 @@ spec:
       labels:
         {{- include "agent-sandbox.frontend.selectorLabels" . | nindent 8 }}
     spec:
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
       - name: frontend
-        image: "{{ .Values.frontend.image.repository }}:{{ .Values.frontend.image.tag | default .Chart.AppVersion }}"
+        image: "{{ include "agent-sandbox.image" (dict "registry" .Values.global.registry "repository" .Values.frontend.image.repository "tag" (.Values.frontend.image.tag | default .Chart.AppVersion)) }}"
         imagePullPolicy: {{ .Values.frontend.image.pullPolicy }}
         ports:
         - name: http

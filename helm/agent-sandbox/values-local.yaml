@@ -1,0 +1,50 @@
+# =============================================================================
+# Agent Sandbox Platform - Local Development Overrides
+# =============================================================================
+# Only values that DIFFER from production (values.yaml) are listed here.
+# Usage: helm upgrade --install ... -f values.yaml -f values-local.yaml
+# =============================================================================
+
+global:
+  environment: development
+  # Empty registry = use locally built images (no remote pull)
+  registry: ""
+  imagePullSecrets: []
+
+# API Server - use local image
+apiServer:
+  image:
+    repository: agent-sandbox/api-server
+    tag: latest
+    pullPolicy: Never
+
+# Frontend - use local image
+frontend:
+  image:
+    repository: agent-sandbox/frontend
+    tag: latest
+    pullPolicy: Never
+
+# Database - local dev password (production uses secrets)
+database:
+  password: postgres
+
+# Sandbox - no Kata runtime locally (OrbStack doesn't support nested VMs)
+sandbox:
+  runtimeClass: ""
+  # Local image name (built via: docker build -t agent-runtime:latest runtime/)
+  defaultImage: agent-runtime
+  defaultImageTag: latest
+  # Local agent-worker image (built via: docker build -t agent-worker:latest ...)
+  agentWorkerImage: agent-worker
+  agentWorkerImageTag: latest
+
+# NetworkPolicy - disabled locally (OrbStack CNI may not support it)
+networkPolicy:
+  enabled: false
+
+# Ingress - OrbStack local domain
+ingress:
+  enabled: true
+  className: nginx
+  host: agent-sandbox.local

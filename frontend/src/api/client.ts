@@ -7,6 +7,7 @@ import type {
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api/v1';
 const API_TIMEOUT = Number(import.meta.env.VITE_API_TIMEOUT) || 30000;
+const API_TIMEOUT_LONG = 120000; // 2분 - 에이전트 도구 실행이 포함된 요청용
 
 export class ApiError extends Error {
   constructor(public code: string, message: string) {
@@ -15,9 +16,9 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
+async function request<T>(endpoint: string, options?: RequestInit, timeout?: number): Promise<T> {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT);
+  const timeoutId = setTimeout(() => controller.abort(), timeout ?? API_TIMEOUT);
 
   try {
     const response = await fetch(`${API_BASE}${endpoint}`, {
@@ -48,9 +49,9 @@ async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
     }
     if (error instanceof Error) {
       if (error.name === 'AbortError') {
-        throw new ApiError('TIMEOUT', '요청 시간이 초과되었습니다.');
+        throw new ApiError('TIMEOUT', '요청 시간이 초과되었습니다. 에이전트가 아직 처리 중일 수 있습니다.');
       }
-      throw new ApiError('NETWORK_ERROR', '네트워크 연결을 확인해주세요.');
+      throw new ApiError('NETWORK_ERROR', `네트워크 오류: ${error.message}`);
     }
     throw new ApiError('UNKNOWN', '알 수 없는 오류가 발생했습니다.');
   } finally {
@@ -87,10 +88,17 @@ export async function deleteAgent(id: string): Promise<void> {
 }
 
 // Sandbox APIs
-export async function createSandbox(agentId: string): Promise<Sandbox> {
+export interface CreateSandboxOptions {
+  agent_id: string;
+  cpu_limit?: string;     // e.g. "0.5", "1", "2" (default: "1")
+  memory_limit?: string;  // e.g. "256Mi", "512Mi", "1Gi" (default: "512Mi")
+  storage_limit?: string; // e.g. "1Gi", "5Gi", "10Gi" (default: "1Gi")
+}
+
+export async function createSandbox(opts: CreateSandboxOptions): Promise<Sandbox> {
   return request('/sandboxes', {
     method: 'POST',
-    body: JSON.stringify({ agent_id: agentId }),
+    body: JSON.stringify(opts),
   });
 }
 
@@ -148,7 +156,14 @@ export async function getConversations(sandboxId: string): Promise<{ conversatio
   return request(`/sandboxes/${sandboxId}/conversations`);
 }
 
-export async function sendMessage(sessionId: string, content: string): Promise<ConversationMessage> {
+// SendMessage now returns a processing status with task_id (async execution)
+export interface SendMessageResponse {
+  status: string;
+  task_id: string;
+  message: string;
+}
+
+export async function sendMessage(sessionId: string, content: string): Promise<SendMessageResponse> {
   return request(`/conversations/${sessionId}/messages`, {
     method: 'POST',
     body: JSON.stringify({ content }),
@@ -161,6 +176,23 @@ export async function getMessages(sessionId: string): Promise<{ messages: Conver
 
 export async function closeConversation(sessionId: string): Promise<void> {
   return request(`/conversations/${sessionId}`, { method: 'DELETE' });
+}
+
+export async function getSessionStatus(sessionId: string): Promise<{ processing: boolean; task_id: string }> {
+  return request(`/conversations/${sessionId}/status`);
+}
+
+export async function getSessionTools(sessionId: string): Promise<{ tools: { name: string; description: string }[]; count: number }> {
+  return request(`/conversations/${sessionId}/tools`);
+}
+
+// Sandbox File Browser APIs
+export async function listFiles(sandboxId: string, path: string = '/workspace'): Promise<{ path: string; files: { name: string; type: string; size: string; permissions: string }[]; count: number }> {
+  return request(`/sandboxes/${sandboxId}/files?path=${encodeURIComponent(path)}`);
+}
+
+export async function getFileContent(sandboxId: string, filePath: string): Promise<{ path: string; content: string }> {
+  return request(`/sandboxes/${sandboxId}/files/content?path=${encodeURIComponent(filePath)}`);
 }
 
 // API Key APIs
@@ -183,6 +215,11 @@ export async function deleteAPIKey(id: string): Promise<void> {
 export async function getUsage(period?: string): Promise<UsageSummary> {
   const query = period ? `?period=${period}` : '';
   return request(`/usage${query}`);
+}
+
+export async function getSandboxUsage(sandboxId: string, period?: string): Promise<UsageSummary & { sandbox_id: string }> {
+  const query = period ? `?period=${period}` : '';
+  return request(`/sandboxes/${sandboxId}/usage${query}`);
 }
 
 export async function getUsageLimits(): Promise<{ limits: UsageLimit[] }> {
@@ -226,7 +263,7 @@ export async function executeTask(sessionId: string, task: string): Promise<{ ta
   return request(`/sessions/${sessionId}/execute`, {
     method: 'POST',
     body: JSON.stringify({ task }),
-  });
+  }, API_TIMEOUT_LONG);
 }
 
 export async function stopExecution(taskId: string): Promise<void> {
@@ -236,6 +273,29 @@ export async function stopExecution(taskId: string): Promise<void> {
 export async function getExecutionSteps(taskId: string, afterId?: string): Promise<{ steps: ExecutionStep[]; count: number }> {
   const query = afterId ? `?after=${afterId}` : '';
   return request(`/tasks/${taskId}/steps${query}`);
+}
+
+// Port forwarding APIs
+export interface PortForwardInfo {
+  sandbox_id: string;
+  port: number;
+  node_port: number;
+  url: string;
+}
+
+export async function exposePort(sandboxId: string, port: number): Promise<PortForwardInfo> {
+  return request(`/sandboxes/${sandboxId}/ports`, {
+    method: 'POST',
+    body: JSON.stringify({ port }),
+  });
+}
+
+export async function unexposePort(sandboxId: string, port: number): Promise<void> {
+  return request(`/sandboxes/${sandboxId}/ports/${port}`, { method: 'DELETE' });
+}
+
+export async function listExposedPorts(sandboxId: string): Promise<PortForwardInfo[]> {
+  return request(`/sandboxes/${sandboxId}/ports`);
 }
 
 // Health check

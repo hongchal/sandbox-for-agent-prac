@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/agent-sandbox/platform/internal/model"
 	"gopkg.in/yaml.v3"
@@ -21,10 +22,10 @@ type AgentDefinition struct {
 
 // AgentDefinitionSpec matches the spec section in YAML
 type AgentDefinitionSpec struct {
-	LLM         model.LLMConfig      `yaml:"llm"`
-	SystemPrompt string             `yaml:"system_prompt"`
-	Tools       []model.Tool         `yaml:"tools"`
-	Runtime     model.RuntimeConfig  `yaml:"runtime"`
+	LLM          model.LLMConfig     `yaml:"llm"`
+	SystemPrompt string              `yaml:"system_prompt"`
+	Tools        []model.Tool        `yaml:"tools"`
+	Runtime      model.RuntimeConfig `yaml:"runtime"`
 }
 
 // LoadAgent loads an agent definition from a YAML file
@@ -52,6 +53,17 @@ func LoadAgent(filePath string) (*model.Agent, error) {
 		return nil, fmt.Errorf("agent version is required")
 	}
 
+	// prompt.md 로드: agent.yaml과 같은 디렉토리에 prompt.md가 있으면 로드
+	// 에이전트별 고유 프롬프트로 사용됩니다.
+	systemPrompt := def.Spec.SystemPrompt // YAML에 인라인으로 있으면 우선 사용
+	if systemPrompt == "" {
+		promptPath := filepath.Join(filepath.Dir(filePath), "prompt.md")
+		if promptData, err := os.ReadFile(promptPath); err == nil {
+			systemPrompt = strings.TrimSpace(string(promptData))
+			log.Printf("Loaded agent prompt from %s (%d chars)", promptPath, len(systemPrompt))
+		}
+	}
+
 	// Convert to model.Agent
 	agent := &model.Agent{
 		ID:          def.ID,
@@ -61,7 +73,7 @@ func LoadAgent(filePath string) (*model.Agent, error) {
 		Status:      model.AgentStatusActive,
 		Spec: model.AgentSpec{
 			LLM:          def.Spec.LLM,
-			SystemPrompt: def.Spec.SystemPrompt,
+			SystemPrompt: systemPrompt,
 			Tools:        def.Spec.Tools,
 			Runtime:      def.Spec.Runtime,
 		},

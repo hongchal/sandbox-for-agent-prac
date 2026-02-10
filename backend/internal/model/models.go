@@ -69,10 +69,10 @@ type Agent struct {
 
 // AgentSpec contains the agent configuration
 type AgentSpec struct {
-	LLM         LLMConfig  `json:"llm" yaml:"llm"`
-	SystemPrompt string    `json:"system_prompt" yaml:"system_prompt"`
-	Tools       []Tool     `json:"tools" yaml:"tools"`
-	Runtime     RuntimeConfig `json:"runtime" yaml:"runtime"`
+	LLM          LLMConfig     `json:"llm" yaml:"llm"`
+	SystemPrompt string        `json:"system_prompt" yaml:"system_prompt"`
+	Tools        []Tool        `json:"tools" yaml:"tools"`
+	Runtime      RuntimeConfig `json:"runtime" yaml:"runtime"`
 }
 
 // LLMConfig contains LLM provider configuration
@@ -90,7 +90,7 @@ type Tool struct {
 
 // RuntimeConfig contains runtime configuration
 type RuntimeConfig struct {
-	Image    string         `json:"image" yaml:"image"`
+	Image     string         `json:"image" yaml:"image"`
 	Resources ResourceConfig `json:"resources" yaml:"resources"`
 }
 
@@ -102,12 +102,15 @@ type ResourceConfig struct {
 
 // Sandbox represents a sandbox instance
 type Sandbox struct {
-	ID        string        `json:"id" db:"id"`
-	AgentID   string        `json:"agent_id" db:"agent_id"`
-	OwnerID   *string       `json:"owner_id,omitempty" db:"owner_id"` // nil means public/shared
-	Status    SandboxStatus `json:"status" db:"status"`
-	CreatedAt time.Time     `json:"created_at" db:"created_at"`
-	UpdatedAt time.Time     `json:"updated_at" db:"updated_at"`
+	ID           string        `json:"id" db:"id"`
+	AgentID      string        `json:"agent_id" db:"agent_id"`
+	OwnerID      *string       `json:"owner_id,omitempty" db:"owner_id"` // nil means public/shared
+	Status       SandboxStatus `json:"status" db:"status"`
+	CPULimit     string        `json:"cpu_limit" db:"cpu_limit"`         // e.g. "1", "2", "0.5"
+	MemoryLimit  string        `json:"memory_limit" db:"memory_limit"`   // e.g. "512Mi", "1Gi"
+	StorageLimit string        `json:"storage_limit" db:"storage_limit"` // e.g. "1Gi", "5Gi"
+	CreatedAt    time.Time     `json:"created_at" db:"created_at"`
+	UpdatedAt    time.Time     `json:"updated_at" db:"updated_at"`
 }
 
 // Task represents a task executed in a sandbox
@@ -175,13 +178,13 @@ type UserAPIKey struct {
 
 // ModelPricing represents the pricing for an LLM model
 type ModelPricing struct {
-	ID                string  `json:"id" db:"id"`
-	Provider          string  `json:"provider" db:"provider"`
-	ModelName         string  `json:"model_name" db:"model_name"`
-	DisplayName       string  `json:"display_name" db:"display_name"`
-	InputPer1MTokens  float64 `json:"input_per_1m_tokens" db:"input_per_1m_tokens"`
-	OutputPer1MTokens float64 `json:"output_per_1m_tokens" db:"output_per_1m_tokens"`
-	IsActive          bool    `json:"is_active" db:"is_active"`
+	ID                string    `json:"id" db:"id"`
+	Provider          string    `json:"provider" db:"provider"`
+	ModelName         string    `json:"model_name" db:"model_name"`
+	DisplayName       string    `json:"display_name" db:"display_name"`
+	InputPer1MTokens  float64   `json:"input_per_1m_tokens" db:"input_per_1m_tokens"`
+	OutputPer1MTokens float64   `json:"output_per_1m_tokens" db:"output_per_1m_tokens"`
+	IsActive          bool      `json:"is_active" db:"is_active"`
 	UpdatedAt         time.Time `json:"updated_at" db:"updated_at"`
 }
 

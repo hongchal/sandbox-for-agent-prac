@@ -1,18 +1,26 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState, useRef, lazy, Suspense } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft, CheckCircle, Clock, Key, MessageSquare, Play,
-  RefreshCw, Send, Terminal, XCircle, BarChart3,
+  RefreshCw, Send, Square, Terminal as TerminalIcon, XCircle, BarChart3, FolderOpen,
+  File, Folder, ChevronRight, Monitor, Loader2,
 } from 'lucide-react';
+
+const SandboxTerminal = lazy(() => import('../components/Terminal'));
+import Markdown from '../components/Markdown';
+import ToolStep from '../components/ToolStep';
 import {
   getSandbox, getTasks, createTask, claimSandbox, getTaskLogs,
   getConversations, createConversation, sendMessage, getMessages, getModels,
-  getUsage, executeTask, stopExecution, getExecutionSteps, ApiError,
+  getUsage, getSandboxUsage, executeTask, stopExecution, getExecutionSteps, getSessionStatus,
+  listFiles, getFileContent, exposePort, unexposePort, listExposedPorts,
+  ApiError,
 } from '../api/client';
+import type { PortForwardInfo } from '../api/client';
 import { useToast } from '../hooks/useToast';
 import type { Sandbox, Task, ConversationSession, ConversationMessage, ModelPricing, UsageSummary, ExecutionStep } from '../types';
 
-type TabId = 'chat' | 'tasks' | 'usage';
+type TabId = 'chat' | 'tasks' | 'files' | 'terminal' | 'usage';
 
 const statusColors: Record<string, string> = {
   pending: 'bg-yellow-500/10 text-yellow-400',
@@ -35,6 +43,72 @@ export default function SandboxDetailPage() {
   const [sandbox, setSandbox] = useState<Sandbox | null>(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<TabId>('chat');
+
+  // ── Agent polling state: lives in parent so tab switches don't kill it ──
+  const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const [execSteps, setExecSteps] = useState<ExecutionStep[]>([]);
+  const [activeSessionForPolling, setActiveSessionForPolling] = useState<string | null>(null);
+  const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const statusPollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  function stopAllPolling() {
+    if (pollingRef.current) { clearInterval(pollingRef.current); pollingRef.current = null; }
+    if (statusPollingRef.current) { clearInterval(statusPollingRef.current); statusPollingRef.current = null; }
+  }
+
+  // Poll execution steps when we have an active task (runs regardless of active tab)
+  useEffect(() => {
+    if (activeTaskId) {
+      // First: load all existing steps from DB immediately (covers page re-entry)
+      (async () => {
+        try {
+          const res = await getExecutionSteps(activeTaskId);
+          if (res.steps?.length > 0) {
+            setExecSteps(res.steps);
+          }
+        } catch { /* ignore */ }
+      })();
+
+      let lastSeenId: string | undefined;
+      pollingRef.current = setInterval(async () => {
+        try {
+          const res = await getExecutionSteps(activeTaskId, lastSeenId);
+          if (res.steps?.length > 0) {
+            if (!lastSeenId) {
+              // First poll: replace (already loaded above, but ensure fresh)
+              setExecSteps(res.steps);
+            } else {
+              // Incremental: append new steps only
+              setExecSteps(prev => [...prev, ...res.steps]);
+            }
+            lastSeenId = res.steps[res.steps.length - 1].id;
+            const lastStep = res.steps[res.steps.length - 1];
+            if (lastStep.step_type === 'finish' || lastStep.step_type === 'error') {
+              stopAllPolling();
+              setSending(false);
+              setActiveTaskId(null);
+            }
+          }
+        } catch { /* ignore */ }
+      }, 1500);
+
+      // Also check session status periodically to detect completion
+      statusPollingRef.current = setInterval(async () => {
+        if (!activeSessionForPolling) return;
+        try {
+          const status = await getSessionStatus(activeSessionForPolling);
+          if (!status.processing) {
+            stopAllPolling();
+            setSending(false);
+            setActiveTaskId(null);
+          }
+        } catch { /* ignore */ }
+      }, 3000);
+
+      return () => stopAllPolling();
+    }
+  }, [activeTaskId, activeSessionForPolling]);
 
   useEffect(() => {
     if (id) loadSandbox();
@@ -67,7 +141,9 @@ export default function SandboxDetailPage() {
 
   const tabs: { id: TabId; label: string; icon: React.ReactNode }[] = [
     { id: 'chat', label: '대화', icon: <MessageSquare className="w-4 h-4" /> },
-    { id: 'tasks', label: '작업', icon: <Terminal className="w-4 h-4" /> },
+    { id: 'files', label: '파일', icon: <FolderOpen className="w-4 h-4" /> },
+    { id: 'terminal', label: '터미널', icon: <Monitor className="w-4 h-4" /> },
+    { id: 'tasks', label: '작업', icon: <TerminalIcon className="w-4 h-4" /> },
     { id: 'usage', label: '사용량', icon: <BarChart3 className="w-4 h-4" /> },
   ];
 
@@ -101,52 +177,59 @@ export default function SandboxDetailPage() {
       </div>
 
       {/* Tab content */}
-      {activeTab === 'chat' && <ChatTab sandboxId={id!} />}
+      {activeTab === 'chat' && <ChatTab sandboxId={id!}
+        activeTaskId={activeTaskId} setActiveTaskId={setActiveTaskId}
+        sending={sending} setSending={setSending}
+        execSteps={execSteps} setExecSteps={setExecSteps}
+        activeSessionForPolling={activeSessionForPolling} setActiveSessionForPolling={setActiveSessionForPolling}
+        stopAllPolling={stopAllPolling}
+      />}
+      {activeTab === 'files' && <FilesTab sandboxId={id!} />}
+      {activeTab === 'terminal' && <TerminalTab sandboxId={id!} />}
       {activeTab === 'tasks' && <TasksTab sandboxId={id!} />}
-      {activeTab === 'usage' && <UsageTab />}
+      {activeTab === 'usage' && <UsageTab sandboxId={id!} />}
     </div>
   );
 }
 
 // ============ Chat Tab ============
-function ChatTab({ sandboxId }: { sandboxId: string }) {
+interface ChatTabProps {
+  sandboxId: string;
+  activeTaskId: string | null;
+  setActiveTaskId: (id: string | null) => void;
+  sending: boolean;
+  setSending: (v: boolean) => void;
+  execSteps: ExecutionStep[];
+  setExecSteps: (v: ExecutionStep[] | ((prev: ExecutionStep[]) => ExecutionStep[])) => void;
+  activeSessionForPolling: string | null;
+  setActiveSessionForPolling: (id: string | null) => void;
+  stopAllPolling: () => void;
+}
+
+function ChatTab({ sandboxId, activeTaskId, setActiveTaskId, sending, setSending, execSteps, setExecSteps, activeSessionForPolling: _, setActiveSessionForPolling, stopAllPolling }: ChatTabProps) {
   const { addToast } = useToast();
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const [sessions, setSessions] = useState<ConversationSession[]>([]);
   const [activeSession, setActiveSession] = useState<string | null>(null);
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
   const [input, setInput] = useState('');
-  const [sending, setSending] = useState(false);
   const [models, setModels] = useState<ModelPricing[]>([]);
   const [selectedProvider, setSelectedProvider] = useState('anthropic');
   const [selectedModel, setSelectedModel] = useState('');
   const [creating, setCreating] = useState(false);
-  // Execute mode state
-  const [executingTaskId, setExecutingTaskId] = useState<string | null>(null);
-  const [execSteps, setExecSteps] = useState<ExecutionStep[]>([]);
-  const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Poll execution steps when executing
+  // Reload messages when task completes (detected by parent polling clearing activeTaskId)
+  const prevTaskIdRef = useRef<string | null>(activeTaskId);
   useEffect(() => {
-    if (executingTaskId) {
-      pollingRef.current = setInterval(async () => {
-        try {
-          const lastId = execSteps.length > 0 ? execSteps[execSteps.length - 1].id : undefined;
-          const res = await getExecutionSteps(executingTaskId, lastId);
-          if (res.steps?.length > 0) {
-            setExecSteps(prev => [...prev, ...res.steps]);
-          }
-          // Check if finished
-          const lastStep = res.steps?.[res.steps.length - 1];
-          if (lastStep && (lastStep.step_type === 'finish' || lastStep.step_type === 'error' || lastStep.step_type === 'interrupted')) {
-            if (pollingRef.current) clearInterval(pollingRef.current);
-            setExecutingTaskId(null);
-          }
-        } catch { /* ignore */ }
-      }, 2000);
-      return () => { if (pollingRef.current) clearInterval(pollingRef.current); };
+    // If task was active and now cleared → task completed, reload messages
+    if (prevTaskIdRef.current && !activeTaskId && activeSession) {
+      loadMessages(activeSession);
+      // 실행 단계를 초기화하여 messages와 중복 표시 방지
+      // (finish step의 content가 messages의 assistant 메시지와 동일하므로)
+      setExecSteps([]);
     }
-  }, [executingTaskId, execSteps.length]);
+    prevTaskIdRef.current = activeTaskId;
+  }, [activeTaskId, activeSession]);
 
   useEffect(() => {
     loadSessions();
@@ -174,7 +257,21 @@ function ChatTab({ sandboxId }: { sandboxId: string }) {
       const res = await getConversations(sandboxId);
       setSessions(res.conversations || []);
       const active = res.conversations?.find(s => s.status === 'active');
-      if (active) setActiveSession(active.id);
+      if (active) {
+        setActiveSession(active.id);
+        setActiveSessionForPolling(active.id);
+        // Check if this session has an active task running (e.g. after tab switch)
+        // Only if parent isn't already tracking a task
+        if (!activeTaskId) {
+          try {
+            const status = await getSessionStatus(active.id);
+            if (status.processing && status.task_id) {
+              setSending(true);
+              setActiveTaskId(status.task_id);
+            }
+          } catch { /* ignore */ }
+        }
+      }
     } catch { /* ignore */ }
   }
 
@@ -217,7 +314,7 @@ function ChatTab({ sandboxId }: { sandboxId: string }) {
       const taskContext = messages.filter(m => m.role === 'user').map(m => m.content).join('\n') + '\n' + userMsg;
       try {
         const res = await executeTask(activeSession!, taskContext);
-        setExecutingTaskId(res.task_id);
+        setActiveTaskId(res.task_id);
         setExecSteps([]);
         addToast('success', '자율 실행이 시작되었습니다.');
       } catch (error) {
@@ -226,28 +323,104 @@ function ChatTab({ sandboxId }: { sandboxId: string }) {
       return;
     }
 
-    // Normal chat mode
+    // Normal chat mode - send message asynchronously and poll for completion
     setSending(true);
+    setExecSteps([]);
+    setActiveTaskId(null);
+    setActiveSessionForPolling(activeSession!);
     try {
-      const response = await sendMessage(activeSession!, userMsg);
-      setMessages(prev => [...prev, response]);
+      const res = await sendMessage(activeSession!, userMsg);
+      // Backend returns task_id immediately - start polling for progress
+      if (res.task_id) {
+        setActiveTaskId(res.task_id);
+      }
+      // If no task_id, parent session status polling will pick it up
     } catch (error) {
       addToast('error', error instanceof ApiError ? error.message : '메시지 전송에 실패했습니다.');
-    } finally {
       setSending(false);
     }
+    // NOTE: sending=false and cleanup now handled by the parent's activeTaskId polling effect
   }
 
   async function handleStopExecution() {
-    if (!executingTaskId) return;
+    if (!activeTaskId) return;
     try {
-      await stopExecution(executingTaskId);
-      if (pollingRef.current) clearInterval(pollingRef.current);
-      setExecutingTaskId(null);
+      await stopExecution(activeTaskId);
+      stopAllPolling();
+      setActiveTaskId(null);
+      setSending(false);
       addToast('success', '실행이 중단되었습니다.');
     } catch (error) {
       addToast('error', error instanceof ApiError ? error.message : '중단에 실패했습니다.');
     }
+  }
+
+  // Group action+observation pairs and render execution steps inline
+  function renderExecSteps(steps: ExecutionStep[], isRunning: boolean) {
+    const elements: React.ReactNode[] = [];
+    let i = 0;
+
+    while (i < steps.length) {
+      const step = steps[i];
+
+      if (step.step_type === 'thinking' || step.step_type === 'thought') {
+        // Thinking/planning text
+        elements.push(
+          <div key={step.id} className="text-sm text-zinc-300 my-2">
+            <Markdown content={step.content || ''} />
+          </div>
+        );
+        i++;
+      } else if (step.step_type === 'action') {
+        // Pair action with its observation (next step)
+        const observation = (i + 1 < steps.length && steps[i + 1].step_type === 'observation')
+          ? steps[i + 1] : null;
+        const isLastStep = observation ? (i + 2 >= steps.length) : (i + 1 >= steps.length);
+        const isStepRunning = isRunning && isLastStep && !observation;
+
+        elements.push(
+          <ToolStep
+            key={step.id}
+            toolName={step.tool_name || 'unknown'}
+            toolInput={step.tool_input}
+            toolOutput={observation?.tool_output}
+            durationMs={observation?.duration_ms}
+            isRunning={isStepRunning}
+            isError={observation?.tool_output?.startsWith('Error') || false}
+          />
+        );
+        i += observation ? 2 : 1;
+      } else if (step.step_type === 'finish') {
+        // finish step의 content는 렌더링하지 않음.
+        // 최종 응답은 messages 목록의 assistant 메시지로 표시되므로
+        // 여기서 렌더링하면 중복됩니다.
+        i++;
+      } else if (step.step_type === 'error') {
+        elements.push(
+          <div key={step.id} className="text-sm text-red-400 bg-red-500/10 rounded-lg px-3 py-2 my-1.5">
+            {step.content || '오류가 발생했습니다.'}
+          </div>
+        );
+        i++;
+      } else {
+        // observation without action (shouldn't happen, but handle gracefully)
+        i++;
+      }
+    }
+
+    // Show spinner at end if still running
+    if (isRunning && steps.length > 0) {
+      const last = steps[steps.length - 1];
+      if (last.step_type !== 'finish' && last.step_type !== 'error') {
+        elements.push(
+          <div key="running-indicator" className="flex items-center gap-2 text-zinc-400 text-xs mt-2">
+            <Loader2 className="w-3 h-3 animate-spin" /> 실행 중...
+          </div>
+        );
+      }
+    }
+
+    return <>{elements}</>;
   }
 
   const filteredModels = models.filter(m => m.provider === selectedProvider);
@@ -298,12 +471,22 @@ function ChatTab({ sandboxId }: { sandboxId: string }) {
           </div>
         ) : (
           <>
-            {/* Messages */}
+            {/* Messages + inline execution steps */}
             <div className="flex-1 overflow-y-auto p-4 space-y-4">
               {messages.map((msg, i) => (
                 <div key={msg.id || i} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                  <div className={`max-w-[80%] rounded-2xl px-4 py-3 ${msg.role === 'user' ? 'bg-blue-600 text-white' : 'bg-zinc-800 text-zinc-200'}`}>
-                    <p className="whitespace-pre-wrap text-sm">{msg.content}</p>
+                  <div className={`rounded-2xl px-4 py-3 ${
+                    msg.role === 'user'
+                      ? 'max-w-[80%] bg-blue-600 text-white'
+                      : 'max-w-[90%] w-full'
+                  }`}>
+                    {msg.role === 'user' ? (
+                      <p className="whitespace-pre-wrap text-sm">{msg.content}</p>
+                    ) : (
+                      <div className="text-sm text-zinc-200">
+                        <Markdown content={msg.content} />
+                      </div>
+                    )}
                     {msg.token_usage && (
                       <p className="text-xs mt-2 opacity-60">
                         {msg.token_usage.total_tokens} tokens · ${msg.cost?.toFixed(4)}
@@ -312,59 +495,45 @@ function ChatTab({ sandboxId }: { sandboxId: string }) {
                   </div>
                 </div>
               ))}
-              {sending && (
+
+              {/* Live execution steps - shown inline after messages */}
+              {execSteps.length > 0 && (
                 <div className="flex justify-start">
-                  <div className="bg-zinc-800 rounded-2xl px-4 py-3">
-                    <RefreshCw className="w-4 h-4 text-zinc-400 animate-spin" />
+                  <div className="max-w-[90%] w-full">
+                    {renderExecSteps(execSteps, sending || !!activeTaskId)}
+                  </div>
+                </div>
+              )}
+
+              {/* Loading indicator when no steps yet */}
+              {sending && execSteps.length === 0 && (
+                <div className="flex justify-start">
+                  <div className="flex items-center gap-2 text-zinc-400 text-sm px-1">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>에이전트가 작업을 준비하고 있습니다...</span>
                   </div>
                 </div>
               )}
               <div ref={messagesEndRef} />
             </div>
-            {/* Execution log panel */}
-            {(executingTaskId || execSteps.length > 0) && (
-              <div className="border-t border-zinc-800 max-h-48 overflow-y-auto bg-zinc-950 p-3">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-medium text-zinc-400">
-                    {executingTaskId ? '실행 중...' : '실행 완료'}
-                  </span>
-                  {executingTaskId && (
-                    <button onClick={handleStopExecution}
-                      className="px-2 py-1 bg-red-600 hover:bg-red-700 text-white text-xs rounded">
-                      중단
-                    </button>
-                  )}
-                </div>
-                <div className="space-y-1">
-                  {execSteps.map(step => (
-                    <div key={step.id} className="flex items-start gap-2 text-xs">
-                      <span className={`font-mono w-16 flex-shrink-0 ${
-                        step.step_type === 'action' ? 'text-blue-400' :
-                        step.step_type === 'observation' ? 'text-green-400' :
-                        step.step_type === 'error' ? 'text-red-400' :
-                        step.step_type === 'finish' ? 'text-emerald-400' :
-                        'text-zinc-500'
-                      }`}>[{step.step_type}]</span>
-                      <span className="text-zinc-300 break-all">
-                        {step.tool_name && <span className="text-yellow-400">{step.tool_name}: </span>}
-                        {step.tool_input || step.tool_output || step.content || ''}
-                      </span>
-                    </div>
-                  ))}
-                  {executingTaskId && <div className="flex items-center gap-2 text-xs text-zinc-500"><RefreshCw className="w-3 h-3 animate-spin" /> 처리 중...</div>}
-                </div>
-              </div>
-            )}
 
             {/* Input */}
             <form onSubmit={handleSend} className="p-3 border-t border-zinc-800">
               <div className="flex gap-2">
                 <input value={input} onChange={e => setInput(e.target.value)} placeholder="메시지를 입력하세요..."
                   className="flex-1 px-4 py-2.5 bg-zinc-800 border border-zinc-700 rounded-xl text-white placeholder-zinc-500 focus:outline-none focus:border-blue-500" disabled={sending} />
-                <button type="submit" disabled={sending || !input.trim()}
-                  className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-xl">
-                  <Send className="w-4 h-4" />
-                </button>
+                {sending ? (
+                  <button type="button" onClick={handleStopExecution}
+                    className="px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white rounded-xl flex items-center gap-1.5"
+                    title="실행 중단">
+                    <Square className="w-4 h-4" />
+                  </button>
+                ) : (
+                  <button type="submit" disabled={!input.trim()}
+                    className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-xl">
+                    <Send className="w-4 h-4" />
+                  </button>
+                )}
               </div>
             </form>
           </>
@@ -438,7 +607,7 @@ function TasksTab({ sandboxId }: { sandboxId: string }) {
       <div className="bg-zinc-900 border border-zinc-800 rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-zinc-800"><h2 className="text-lg font-semibold text-white">작업 목록</h2></div>
         {tasks.length === 0 ? (
-          <div className="px-6 py-8 text-center"><Terminal className="w-8 h-8 text-zinc-600 mx-auto mb-2" /><p className="text-zinc-400">아직 작업이 없습니다</p></div>
+          <div className="px-6 py-8 text-center"><TerminalIcon className="w-8 h-8 text-zinc-600 mx-auto mb-2" /><p className="text-zinc-400">아직 작업이 없습니다</p></div>
         ) : (
           <div className="divide-y divide-zinc-800">
             {tasks.map(task => (
@@ -472,44 +641,368 @@ function TasksTab({ sandboxId }: { sandboxId: string }) {
   );
 }
 
-// ============ Usage Tab ============
-function UsageTab() {
-  const [usage, setUsage] = useState<UsageSummary | null>(null);
-  const [period, setPeriod] = useState('monthly');
+// ============ Files Tab ============
+interface FileEntry {
+  name: string;
+  type: string;
+  size: string;
+  permissions: string;
+}
 
-  useEffect(() => { loadUsage(); }, [period]);
+function FilesTab({ sandboxId }: { sandboxId: string }) {
+  const { addToast } = useToast();
+  const [currentPath, setCurrentPath] = useState('/workspace');
+  const [files, setFiles] = useState<FileEntry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [selectedFile, setSelectedFile] = useState<string | null>(null);
+  const [fileContent, setFileContent] = useState<string>('');
+  const [loadingContent, setLoadingContent] = useState(false);
+
+  useEffect(() => {
+    loadFiles(currentPath);
+  }, [currentPath, sandboxId]);
+
+  async function loadFiles(path: string) {
+    setLoading(true);
+    try {
+      const res = await listFiles(sandboxId, path);
+      setFiles(res.files || []);
+    } catch (error) {
+      addToast('error', error instanceof ApiError ? error.message : '파일 목록을 불러올 수 없습니다.');
+      setFiles([]);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleFileClick(entry: FileEntry) {
+    if (entry.type === 'dir') {
+      const newPath = currentPath === '/' ? `/${entry.name}` : `${currentPath}/${entry.name}`;
+      setCurrentPath(newPath);
+      setSelectedFile(null);
+      setFileContent('');
+    } else {
+      const filePath = `${currentPath}/${entry.name}`;
+      setSelectedFile(filePath);
+      setLoadingContent(true);
+      try {
+        const res = await getFileContent(sandboxId, filePath);
+        setFileContent(res.content);
+      } catch (error) {
+        setFileContent('파일 내용을 불러올 수 없습니다.');
+        addToast('error', error instanceof ApiError ? error.message : '파일을 읽을 수 없습니다.');
+      } finally {
+        setLoadingContent(false);
+      }
+    }
+  }
+
+  function handleNavigateUp() {
+    const parts = currentPath.split('/').filter(Boolean);
+    if (parts.length > 1) {
+      setCurrentPath('/' + parts.slice(0, -1).join('/'));
+    } else {
+      setCurrentPath('/');
+    }
+    setSelectedFile(null);
+    setFileContent('');
+  }
+
+  const pathParts = currentPath.split('/').filter(Boolean);
+
+  return (
+    <div className="flex gap-4 h-[calc(100vh-280px)] min-h-[500px]">
+      {/* File list */}
+      <div className="w-80 flex-shrink-0 bg-zinc-900 border border-zinc-800 rounded-xl overflow-hidden flex flex-col">
+        {/* Breadcrumb */}
+        <div className="p-3 border-b border-zinc-800">
+          <div className="flex items-center gap-1 text-sm">
+            <button onClick={() => { setCurrentPath('/'); setSelectedFile(null); setFileContent(''); }}
+              className="text-zinc-400 hover:text-white">/</button>
+            {pathParts.map((part, i) => (
+              <span key={i} className="flex items-center gap-1">
+                <ChevronRight className="w-3 h-3 text-zinc-600" />
+                <button onClick={() => {
+                  setCurrentPath('/' + pathParts.slice(0, i + 1).join('/'));
+                  setSelectedFile(null);
+                  setFileContent('');
+                }} className="text-zinc-400 hover:text-white">{part}</button>
+              </span>
+            ))}
+          </div>
+        </div>
+
+        {/* Actions */}
+        <div className="px-3 py-2 border-b border-zinc-800 flex gap-2">
+          <button onClick={handleNavigateUp} disabled={currentPath === '/'}
+            className="px-2 py-1 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-30 text-zinc-300 text-xs rounded">
+            .. 상위
+          </button>
+          <button onClick={() => loadFiles(currentPath)}
+            className="px-2 py-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs rounded flex items-center gap-1">
+            <RefreshCw className="w-3 h-3" /> 새로고침
+          </button>
+        </div>
+
+        {/* File list */}
+        <div className="flex-1 overflow-y-auto">
+          {loading ? (
+            <div className="flex items-center justify-center py-8">
+              <RefreshCw className="w-5 h-5 text-zinc-400 animate-spin" />
+            </div>
+          ) : files.length === 0 ? (
+            <div className="p-4 text-center text-zinc-500 text-sm">파일이 없습니다</div>
+          ) : (
+            <div className="divide-y divide-zinc-800/50">
+              {/* Sort: directories first, then files */}
+              {[...files].sort((a, b) => {
+                if (a.type === 'dir' && b.type !== 'dir') return -1;
+                if (a.type !== 'dir' && b.type === 'dir') return 1;
+                return a.name.localeCompare(b.name);
+              }).map(entry => (
+                <button key={entry.name} onClick={() => handleFileClick(entry)}
+                  className={`w-full text-left px-3 py-2.5 text-sm transition-colors hover:bg-zinc-800/50 flex items-center gap-2.5 ${
+                    selectedFile === `${currentPath}/${entry.name}` ? 'bg-zinc-800 text-white' : 'text-zinc-300'
+                  }`}>
+                  {entry.type === 'dir' ? (
+                    <Folder className="w-4 h-4 text-yellow-400 flex-shrink-0" />
+                  ) : (
+                    <File className="w-4 h-4 text-zinc-500 flex-shrink-0" />
+                  )}
+                  <span className="truncate flex-1">{entry.name}</span>
+                  <span className="text-xs text-zinc-600 flex-shrink-0">
+                    {entry.type === 'dir' ? '' : formatFileSize(entry.size)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* File content viewer */}
+      <div className="flex-1 bg-zinc-900 border border-zinc-800 rounded-xl overflow-hidden flex flex-col">
+        {!selectedFile ? (
+          <div className="flex-1 flex items-center justify-center text-zinc-500">
+            <div className="text-center">
+              <File className="w-12 h-12 mx-auto mb-3 opacity-50" />
+              <p>파일을 선택하세요</p>
+              <p className="text-sm mt-1">왼쪽 목록에서 파일을 클릭하면 내용을 볼 수 있습니다</p>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="px-4 py-3 border-b border-zinc-800 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <File className="w-4 h-4 text-zinc-400" />
+                <span className="text-sm font-medium text-white">{selectedFile}</span>
+              </div>
+            </div>
+            <div className="flex-1 overflow-auto p-4">
+              {loadingContent ? (
+                <div className="flex items-center justify-center py-8">
+                  <RefreshCw className="w-5 h-5 text-zinc-400 animate-spin" />
+                </div>
+              ) : (
+                <pre className="text-sm text-zinc-300 font-mono whitespace-pre-wrap break-words leading-relaxed">
+                  {fileContent || '(빈 파일)'}
+                </pre>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function formatFileSize(sizeStr: string): string {
+  const bytes = parseInt(sizeStr, 10);
+  if (isNaN(bytes)) return sizeStr;
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}K`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}M`;
+}
+
+// ============ Usage Tab ============
+function UsageTab({ sandboxId }: { sandboxId: string }) {
+  const [sandboxUsage, setSandboxUsage] = useState<UsageSummary | null>(null);
+  const [totalUsage, setTotalUsage] = useState<UsageSummary | null>(null);
+  const [period, setPeriod] = useState('all');
+
+  useEffect(() => { loadUsage(); }, [period, sandboxId]);
 
   async function loadUsage() {
-    try { setUsage(await getUsage(period)); } catch { /* ignore */ }
+    try {
+      const [sbx, total] = await Promise.all([
+        getSandboxUsage(sandboxId, period),
+        getUsage(period === 'all' ? 'monthly' : period),
+      ]);
+      setSandboxUsage(sbx);
+      setTotalUsage(total);
+    } catch { /* ignore */ }
   }
 
   return (
     <div className="space-y-6">
+      {/* Sandbox usage */}
       <div className="flex items-center gap-4">
-        <h2 className="text-lg font-semibold text-white">사용량</h2>
+        <h2 className="text-lg font-semibold text-white">이 샌드박스 사용량</h2>
         <select value={period} onChange={e => setPeriod(e.target.value)}
           className="px-3 py-1.5 bg-zinc-800 border border-zinc-700 rounded-lg text-sm text-white">
+          <option value="all">전체</option>
           <option value="monthly">월간</option>
           <option value="daily">일간</option>
         </select>
       </div>
-      {usage && (
+      {sandboxUsage && (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-5">
-            <p className="text-sm text-zinc-400">총 비용 (추정)</p>
-            <p className="text-2xl font-bold text-white mt-1">${usage.total_cost?.toFixed(4)}</p>
+            <p className="text-sm text-zinc-400">샌드박스 비용</p>
+            <p className="text-2xl font-bold text-white mt-1">${sandboxUsage.total_cost?.toFixed(4)}</p>
           </div>
           <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-5">
             <p className="text-sm text-zinc-400">입력 토큰</p>
-            <p className="text-2xl font-bold text-white mt-1">{(usage.total_input_tokens || 0).toLocaleString()}</p>
+            <p className="text-2xl font-bold text-white mt-1">{(sandboxUsage.total_input_tokens || 0).toLocaleString()}</p>
           </div>
           <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-5">
             <p className="text-sm text-zinc-400">출력 토큰</p>
-            <p className="text-2xl font-bold text-white mt-1">{(usage.total_output_tokens || 0).toLocaleString()}</p>
+            <p className="text-2xl font-bold text-white mt-1">{(sandboxUsage.total_output_tokens || 0).toLocaleString()}</p>
           </div>
         </div>
       )}
-      {!usage && <p className="text-zinc-500">사용 기록이 없습니다.</p>}
+      {!sandboxUsage && <p className="text-zinc-500">사용 기록이 없습니다.</p>}
+
+      {/* Total usage (all sandboxes) */}
+      {totalUsage && (
+        <>
+          <h2 className="text-lg font-semibold text-white pt-4 border-t border-zinc-800">전체 사용량 (월간)</h2>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="bg-zinc-900/50 border border-zinc-800 rounded-xl p-5">
+              <p className="text-sm text-zinc-500">전체 비용</p>
+              <p className="text-xl font-bold text-zinc-300 mt-1">${totalUsage.total_cost?.toFixed(4)}</p>
+            </div>
+            <div className="bg-zinc-900/50 border border-zinc-800 rounded-xl p-5">
+              <p className="text-sm text-zinc-500">전체 입력 토큰</p>
+              <p className="text-xl font-bold text-zinc-300 mt-1">{(totalUsage.total_input_tokens || 0).toLocaleString()}</p>
+            </div>
+            <div className="bg-zinc-900/50 border border-zinc-800 rounded-xl p-5">
+              <p className="text-sm text-zinc-500">전체 출력 토큰</p>
+              <p className="text-xl font-bold text-zinc-300 mt-1">{(totalUsage.total_output_tokens || 0).toLocaleString()}</p>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ============ Terminal Tab ============
+function TerminalTab({ sandboxId }: { sandboxId: string }) {
+  const [ports, setPorts] = useState<PortForwardInfo[]>([]);
+  const [portInput, setPortInput] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const loadPorts = async () => {
+    try {
+      const data = await listExposedPorts(sandboxId);
+      setPorts(data || []);
+    } catch { /* ignore */ }
+  };
+
+  useEffect(() => { loadPorts(); }, [sandboxId]);
+
+  const handleExpose = async () => {
+    const port = parseInt(portInput);
+    if (!port || port < 1 || port > 65535) return;
+    setLoading(true);
+    try {
+      await exposePort(sandboxId, port);
+      setPortInput('');
+      await loadPorts();
+    } catch (err) {
+      alert(err instanceof ApiError ? err.message : '포트 열기 실패');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleUnexpose = async (port: number) => {
+    try {
+      await unexposePort(sandboxId, port);
+      await loadPorts();
+    } catch { /* ignore */ }
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Terminal */}
+      <div className="bg-zinc-900 rounded-xl border border-zinc-800 p-2" style={{ height: '400px' }}>
+        <Suspense fallback={<div className="flex items-center justify-center h-full text-zinc-400">터미널 로딩 중...</div>}>
+          <SandboxTerminal sandboxId={sandboxId} isActive={true} />
+        </Suspense>
+      </div>
+
+      {/* Port Management */}
+      <div className="bg-zinc-900 rounded-xl border border-zinc-800 p-4">
+        <h3 className="text-sm font-semibold text-white mb-3">포트 포워딩</h3>
+        <p className="text-xs text-zinc-500 mb-3">
+          터미널에서 웹서버를 실행한 후, 해당 포트를 열면 로컬 브라우저에서 접근할 수 있습니다.
+        </p>
+
+        {/* Open port form */}
+        <div className="flex gap-2 mb-4">
+          <input
+            type="number"
+            min="1"
+            max="65535"
+            placeholder="포트 번호 (예: 8000)"
+            value={portInput}
+            onChange={e => setPortInput(e.target.value)}
+            onKeyDown={e => e.key === 'Enter' && handleExpose()}
+            className="flex-1 px-3 py-2 bg-zinc-800 border border-zinc-700 rounded-lg text-white text-sm placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+          />
+          <button
+            onClick={handleExpose}
+            disabled={loading || !portInput}
+            className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm rounded-lg font-medium"
+          >
+            {loading ? '열는 중...' : '포트 열기'}
+          </button>
+        </div>
+
+        {/* Active ports list */}
+        {ports.length > 0 && (
+          <div className="space-y-2">
+            {ports.map(p => (
+              <div key={p.port} className="flex items-center justify-between bg-zinc-800 rounded-lg px-4 py-2">
+                <div className="flex items-center gap-3">
+                  <span className="text-green-400 text-xs font-mono">:{p.port}</span>
+                  <span className="text-zinc-500 text-xs">→</span>
+                  <a
+                    href={p.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-blue-400 hover:text-blue-300 text-sm underline"
+                  >
+                    {p.url}
+                  </a>
+                </div>
+                <button
+                  onClick={() => handleUnexpose(p.port)}
+                  className="text-xs text-red-400 hover:text-red-300 px-2 py-1 rounded hover:bg-zinc-700"
+                >
+                  닫기
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {ports.length === 0 && (
+          <p className="text-xs text-zinc-600">열린 포트가 없습니다.</p>
+        )}
+      </div>
     </div>
   );
 }

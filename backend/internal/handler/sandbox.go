@@ -2,6 +2,9 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/agent-sandbox/platform/internal/errors"
@@ -23,7 +26,10 @@ func NewSandboxHandler(manager *sandbox.Manager) *SandboxHandler {
 
 // CreateSandboxRequest represents the request body for creating a sandbox
 type CreateSandboxRequest struct {
-	AgentID string `json:"agent_id"`
+	AgentID      string `json:"agent_id"`
+	CPULimit     string `json:"cpu_limit,omitempty"`     // e.g. "0.5", "1", "2" (default: "1")
+	MemoryLimit  string `json:"memory_limit,omitempty"`  // e.g. "256Mi", "512Mi", "1Gi" (default: "512Mi")
+	StorageLimit string `json:"storage_limit,omitempty"` // e.g. "1Gi", "5Gi", "10Gi" (default: "1Gi")
 }
 
 // CreateSandbox creates a new sandbox
@@ -51,13 +57,17 @@ func (h *SandboxHandler) CreateSandbox(c *fiber.Ctx) error {
 		return c.Status(errors.HTTPStatus(appErr)).JSON(errors.ToResponse(appErr))
 	}
 
-	sandbox, err := h.manager.CreateSandbox(ctx, req.AgentID)
+	sb, err := h.manager.CreateSandbox(ctx, req.AgentID, &sandbox.ResourceOptions{
+		CPULimit:     req.CPULimit,
+		MemoryLimit:  req.MemoryLimit,
+		StorageLimit: req.StorageLimit,
+	})
 	if err != nil {
 		appErr := errors.ToAppError(err, errors.ErrorCodeInternal, "failed to create sandbox")
 		return c.Status(errors.HTTPStatus(appErr)).JSON(errors.ToResponse(appErr))
 	}
 
-	return c.Status(fiber.StatusCreated).JSON(sandbox)
+	return c.Status(fiber.StatusCreated).JSON(sb)
 }
 
 // ListSandboxes returns all sandboxes for the current user
@@ -95,7 +105,7 @@ func (h *SandboxHandler) ListSandboxes(c *fiber.Ctx) error {
 // @Failure 404 {object} ErrorResponse "Sandbox not found"
 // @Router /sandboxes/{id} [get]
 func (h *SandboxHandler) GetSandbox(c *fiber.Ctx) error {
-	id := c.Params("id")
+	id := strings.Clone(c.Params("id"))
 	if id == "" {
 		err := errors.NewInvalidInputError("sandbox ID is required")
 		return c.Status(errors.HTTPStatus(err)).JSON(errors.ToResponse(err))
@@ -131,7 +141,7 @@ func (h *SandboxHandler) ClaimSandbox(c *fiber.Ctx) error {
 	ctx, cancel := context.WithTimeout(c.UserContext(), 10*time.Second)
 	defer cancel()
 
-	id := c.Params("id")
+	id := strings.Clone(c.Params("id"))
 	if id == "" {
 		err := errors.NewInvalidInputError("sandbox ID is required")
 		return c.Status(errors.HTTPStatus(err)).JSON(errors.ToResponse(err))
@@ -170,7 +180,7 @@ func (h *SandboxHandler) DeleteSandbox(c *fiber.Ctx) error {
 	ctx, cancel := context.WithTimeout(c.UserContext(), 30*time.Second)
 	defer cancel()
 
-	id := c.Params("id")
+	id := strings.Clone(c.Params("id"))
 	if id == "" {
 		err := errors.NewInvalidInputError("sandbox ID is required")
 		return c.Status(errors.HTTPStatus(err)).JSON(errors.ToResponse(err))
@@ -182,4 +192,175 @@ func (h *SandboxHandler) DeleteSandbox(c *fiber.Ctx) error {
 	}
 
 	return c.SendStatus(fiber.StatusNoContent)
+}
+
+// FileEntry represents a file or directory in the sandbox
+type FileEntry struct {
+	Name  string `json:"name"`
+	Type  string `json:"type"` // "file" or "dir"
+	Size  string `json:"size"`
+	Perms string `json:"permissions"`
+}
+
+// ListFiles lists files in a sandbox directory
+// @Summary List files in sandbox
+// @Description Lists files and directories at the specified path inside the sandbox
+// @Tags Sandboxes
+// @Produce json
+// @Param id path string true "Sandbox UUID"
+// @Param path query string false "Directory path (default: /workspace)"
+// @Success 200 {object} map[string]interface{} "File listing"
+// @Failure 400 {object} ErrorResponse "Invalid input"
+// @Failure 404 {object} ErrorResponse "Sandbox not found"
+// @Router /sandboxes/{id}/files [get]
+func (h *SandboxHandler) ListFiles(c *fiber.Ctx) error {
+	ctx, cancel := context.WithTimeout(c.UserContext(), 10*time.Second)
+	defer cancel()
+
+	id := strings.Clone(c.Params("id"))
+	if id == "" {
+		appErr := errors.NewInvalidInputError("sandbox ID is required")
+		return c.Status(errors.HTTPStatus(appErr)).JSON(errors.ToResponse(appErr))
+	}
+
+	dirPath := c.Query("path", "/workspace")
+
+	// ls -la with JSON-friendly output: type, permissions, size, name
+	// Using stat-based approach for reliable parsing
+	cmd := []string{"sh", "-c",
+		`ls -la "` + dirPath + `" | tail -n +2 | awk '{
+			type = (substr($1,1,1) == "d") ? "dir" : "file";
+			printf "{\"name\":\"%s\",\"type\":\"%s\",\"size\":\"%s\",\"permissions\":\"%s\"}\n", $NF, type, $5, $1
+		}'`,
+	}
+
+	output, err := h.manager.ExecInSandbox(ctx, id, cmd)
+	if err != nil {
+		appErr := errors.ToAppError(err, errors.ErrorCodeInternal, "failed to list files")
+		return c.Status(errors.HTTPStatus(appErr)).JSON(errors.ToResponse(appErr))
+	}
+
+	// Parse each line as a FileEntry
+	var files []FileEntry
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		if line == "" {
+			continue
+		}
+		var entry FileEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			continue // skip unparseable lines
+		}
+		// Skip . and ..
+		if entry.Name == "." || entry.Name == ".." {
+			continue
+		}
+		files = append(files, entry)
+	}
+
+	if files == nil {
+		files = []FileEntry{}
+	}
+
+	return c.JSON(fiber.Map{
+		"path":  dirPath,
+		"files": files,
+		"count": len(files),
+	})
+}
+
+// GetFileContent returns the content of a file in the sandbox
+// @Summary Get file content from sandbox
+// @Description Returns the content of a file at the specified path inside the sandbox
+// @Tags Sandboxes
+// @Produce json
+// @Param id path string true "Sandbox UUID"
+// @Param path query string true "File path"
+// @Success 200 {object} map[string]interface{} "File content"
+// @Failure 400 {object} ErrorResponse "Invalid input"
+// @Failure 404 {object} ErrorResponse "Sandbox or file not found"
+// @Router /sandboxes/{id}/files/content [get]
+func (h *SandboxHandler) GetFileContent(c *fiber.Ctx) error {
+	ctx, cancel := context.WithTimeout(c.UserContext(), 10*time.Second)
+	defer cancel()
+
+	id := strings.Clone(c.Params("id"))
+	if id == "" {
+		appErr := errors.NewInvalidInputError("sandbox ID is required")
+		return c.Status(errors.HTTPStatus(appErr)).JSON(errors.ToResponse(appErr))
+	}
+
+	filePath := c.Query("path")
+	if filePath == "" {
+		appErr := errors.NewInvalidInputError("path query parameter is required")
+		return c.Status(errors.HTTPStatus(appErr)).JSON(errors.ToResponse(appErr))
+	}
+
+	cmd := []string{"cat", filePath}
+	content, err := h.manager.ExecInSandbox(ctx, id, cmd)
+	if err != nil {
+		appErr := errors.ToAppError(err, errors.ErrorCodeNotFound, "file not found or not readable")
+		return c.Status(errors.HTTPStatus(appErr)).JSON(errors.ToResponse(appErr))
+	}
+
+	return c.JSON(fiber.Map{
+		"path":    filePath,
+		"content": content,
+	})
+}
+
+// ExposePort creates a NodePort Service to expose a sandbox pod's port
+func (h *SandboxHandler) ExposePort(c *fiber.Ctx) error {
+	id := strings.Clone(c.Params("id"))
+	if id == "" {
+		return c.Status(400).JSON(fiber.Map{"error": "sandbox ID is required"})
+	}
+
+	var req struct {
+		Port int `json:"port"`
+	}
+	if err := c.BodyParser(&req); err != nil || req.Port <= 0 || req.Port > 65535 {
+		return c.Status(400).JSON(fiber.Map{"error": "valid port number (1-65535) is required"})
+	}
+
+	info, err := h.manager.ExposePort(c.Context(), id, req.Port)
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.Status(201).JSON(info)
+}
+
+// UnexposePort removes a port exposure
+func (h *SandboxHandler) UnexposePort(c *fiber.Ctx) error {
+	id := strings.Clone(c.Params("id"))
+	portStr := strings.Clone(c.Params("port"))
+
+	var port int
+	if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil || port <= 0 {
+		return c.Status(400).JSON(fiber.Map{"error": "valid port number is required"})
+	}
+
+	if err := h.manager.UnexposePort(c.Context(), id, port); err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.SendStatus(204)
+}
+
+// ListExposedPorts returns all exposed ports for a sandbox
+func (h *SandboxHandler) ListExposedPorts(c *fiber.Ctx) error {
+	id := strings.Clone(c.Params("id"))
+	if id == "" {
+		return c.Status(400).JSON(fiber.Map{"error": "sandbox ID is required"})
+	}
+
+	ports, err := h.manager.ListExposedPorts(c.Context(), id)
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
+	}
+	if ports == nil {
+		ports = make([]sandbox.PortForwardInfo, 0)
+	}
+
+	return c.JSON(ports)
 }

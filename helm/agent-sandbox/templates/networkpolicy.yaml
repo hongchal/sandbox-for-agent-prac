@@ -1,0 +1,72 @@
+{{- if .Values.networkPolicy.enabled }}
+# NetworkPolicy for sandbox pods (agent-sandbox-workloads namespace)
+# Restricts sandbox pod network access:
+#   Ingress: only from Backend API pods (for agent-worker communication)
+#   Egress: only to Backend API (callbacks) + DNS + LLM API endpoints
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "agent-sandbox.fullname" . }}-sandbox-policy
+  namespace: {{ .Values.sandbox.namespace }}
+  labels:
+    {{- include "agent-sandbox.labels" . | nindent 4 }}
+    app.kubernetes.io/component: network-policy
+spec:
+  # Apply to all pods in the sandbox namespace that have sandbox-id label
+  podSelector:
+    matchLabels:
+      app: agent-sandbox
+  policyTypes:
+    - Ingress
+    - Egress
+
+  ingress:
+    # Allow Backend API → agent-worker (port 9090)
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: api-server
+      ports:
+        - protocol: TCP
+          port: 9090
+
+    {{- if .Values.networkPolicy.allowWebPreview }}
+    # Allow NodePort traffic for web preview (port 8000)
+    - ports:
+        - protocol: TCP
+          port: 8000
+    {{- end }}
+
+  egress:
+    # 1. DNS resolution (required for any outbound)
+    - to: []
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+    # 2. Callback to Backend API service
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: api-server
+      ports:
+        - protocol: TCP
+          port: {{ .Values.apiServer.service.port }}
+
+    # 3. HTTPS to LLM API endpoints (Anthropic, OpenAI, etc.)
+    - ports:
+        - protocol: TCP
+          port: 443
+
+    {{- if .Values.networkPolicy.extraEgressRules }}
+    {{- toYaml .Values.networkPolicy.extraEgressRules | nindent 4 }}
+    {{- end }}
+{{- end }}

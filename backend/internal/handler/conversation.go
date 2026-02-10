@@ -2,12 +2,12 @@ package handler
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/google/uuid"
 
 	agentpkg "github.com/agent-sandbox/platform/internal/agent"
-	"github.com/agent-sandbox/platform/internal/billing"
 	"github.com/agent-sandbox/platform/internal/crypto"
 	apperrors "github.com/agent-sandbox/platform/internal/errors"
 	"github.com/agent-sandbox/platform/internal/model"
@@ -38,6 +38,7 @@ func NewConversationHandler(
 type CreateConversationRequest struct {
 	ModelProvider string `json:"model_provider"`
 	ModelName     string `json:"model_name"`
+	AgentID       string `json:"agent_id,omitempty"` // optional, defaults to "code-generator"
 }
 
 // CreateConversation creates a new conversation session
@@ -54,7 +55,8 @@ type CreateConversationRequest struct {
 // @Failure 500 {object} ErrorResponse "Internal error"
 // @Router /sandboxes/{id}/conversations [post]
 func (h *ConversationHandler) CreateConversation(c *fiber.Ctx) error {
-	sandboxID := c.Params("id")
+	// IMPORTANT: strings.Clone copies Fiber's reusable buffer so it won't be overwritten
+	sandboxID := strings.Clone(c.Params("id"))
 	if sandboxID == "" {
 		err := apperrors.NewInvalidInputError("sandbox ID is required")
 		return c.Status(apperrors.HTTPStatus(err)).JSON(apperrors.ToResponse(err))
@@ -93,10 +95,15 @@ func (h *ConversationHandler) CreateConversation(c *fiber.Ctx) error {
 		return c.Status(500).JSON(ErrorResponse{Error: "Encryption not configured", Code: "INTERNAL_ERROR"})
 	}
 
+	agentID := req.AgentID
+	if agentID == "" {
+		agentID = "code-generator"
+	}
+
 	session, err := h.agentManager.CreateSession(c.Context(), agentpkg.CreateSessionRequest{
 		OwnerID:   ownerID,
 		SandboxID: sandboxID,
-		AgentID:   "code-generator", // Default agent for sandbox
+		AgentID:   agentID,
 		ModelRequest: agentpkg.ModelRequest{
 			Provider:  req.ModelProvider,
 			ModelName: req.ModelName,
@@ -120,7 +127,7 @@ func (h *ConversationHandler) CreateConversation(c *fiber.Ctx) error {
 // @Success 200 {object} map[string]interface{} "conversations and count"
 // @Router /sandboxes/{id}/conversations [get]
 func (h *ConversationHandler) ListConversations(c *fiber.Ctx) error {
-	sandboxID := c.Params("id")
+	sandboxID := strings.Clone(c.Params("id"))
 	sessions, err := h.convRepo.ListSessionsBySandbox(c.Context(), sandboxID)
 	if err != nil {
 		appErr := apperrors.NewInternalError("failed to list sessions", err)
@@ -137,21 +144,24 @@ type SendMessageRequest struct {
 	Content string `json:"content"`
 }
 
-// SendMessage sends a message to a conversation and gets the agent response
+// SendMessage sends a message to a conversation and starts the agent asynchronously
 // @Summary Send message
-// @Description Sends a user message and receives the agent's response
+// @Description Sends a user message and starts agent processing in the background.
+//
+//	Poll /conversations/{id}/status and /tasks/{taskId}/steps for progress.
+//
 // @Tags Conversations
 // @Accept json
 // @Produce json
 // @Param id path string true "Session UUID"
 // @Param body body SendMessageRequest true "Send message request"
-// @Success 200 {object} map[string]interface{} "Agent response"
+// @Success 202 {object} map[string]interface{} "Accepted - processing started"
 // @Failure 400 {object} ErrorResponse "Invalid input"
-// @Failure 402 {object} ErrorResponse "Usage limit exceeded"
+// @Failure 409 {object} ErrorResponse "Session busy"
 // @Failure 502 {object} ErrorResponse "LLM error"
 // @Router /conversations/{id}/messages [post]
 func (h *ConversationHandler) SendMessage(c *fiber.Ctx) error {
-	sessionID := c.Params("id")
+	sessionID := strings.Clone(c.Params("id"))
 
 	var req SendMessageRequest
 	if err := c.BodyParser(&req); err != nil || req.Content == "" {
@@ -159,12 +169,19 @@ func (h *ConversationHandler) SendMessage(c *fiber.Ctx) error {
 		return c.Status(apperrors.HTTPStatus(appErr)).JSON(apperrors.ToResponse(appErr))
 	}
 
-	response, err := h.agentManager.SendMessage(c.Context(), sessionID, req.Content)
+	taskID, err := h.agentManager.SendMessageAsync(c.Context(), sessionID, req.Content)
 	if err != nil {
-		return c.Status(502).JSON(ErrorResponse{Error: "agent error", Code: "LLM_ERROR"})
+		if strings.Contains(err.Error(), "already processing") {
+			return c.Status(409).JSON(ErrorResponse{Error: err.Error(), Code: "SESSION_BUSY"})
+		}
+		return c.Status(502).JSON(ErrorResponse{Error: "agent error: " + err.Error(), Code: "LLM_ERROR"})
 	}
 
-	return c.JSON(response)
+	return c.Status(fiber.StatusAccepted).JSON(fiber.Map{
+		"status":  "processing",
+		"task_id": taskID,
+		"message": "메시지를 수신했습니다. 에이전트가 작업을 시작합니다.",
+	})
 }
 
 // GetMessages returns the message history for a conversation session
@@ -176,7 +193,7 @@ func (h *ConversationHandler) SendMessage(c *fiber.Ctx) error {
 // @Success 200 {object} map[string]interface{} "messages and count"
 // @Router /conversations/{id}/messages [get]
 func (h *ConversationHandler) GetMessages(c *fiber.Ctx) error {
-	sessionID := c.Params("id")
+	sessionID := strings.Clone(c.Params("id"))
 	messages, err := h.convRepo.GetMessages(c.Context(), sessionID)
 	if err != nil {
 		appErr := apperrors.NewInternalError("failed to get messages", err)
@@ -196,12 +213,48 @@ func (h *ConversationHandler) GetMessages(c *fiber.Ctx) error {
 // @Success 204 "No Content"
 // @Router /conversations/{id} [delete]
 func (h *ConversationHandler) CloseConversation(c *fiber.Ctx) error {
-	sessionID := c.Params("id")
+	sessionID := strings.Clone(c.Params("id"))
 	if err := h.agentManager.CloseSession(c.Context(), sessionID); err != nil {
 		appErr := apperrors.NewInternalError("failed to close session", err)
 		return c.Status(apperrors.HTTPStatus(appErr)).JSON(apperrors.ToResponse(appErr))
 	}
 	return c.SendStatus(fiber.StatusNoContent)
+}
+
+// GetSessionStatus returns whether the session is currently processing
+// @Summary Get session status
+// @Description Returns if the agent is currently processing and the active task ID
+// @Tags Conversations
+// @Produce json
+// @Param id path string true "Session UUID"
+// @Success 200 {object} map[string]interface{}
+// @Router /conversations/{id}/status [get]
+func (h *ConversationHandler) GetSessionStatus(c *fiber.Ctx) error {
+	sessionID := strings.Clone(c.Params("id"))
+	processing, taskID := h.agentManager.GetSessionStatus(sessionID)
+	return c.JSON(fiber.Map{
+		"processing": processing,
+		"task_id":    taskID,
+	})
+}
+
+// GetTools returns the list of tools available to a conversation session
+// @Summary Get session tools
+// @Description Returns the tools available in this session's sandbox
+// @Tags Conversations
+// @Produce json
+// @Param id path string true "Session UUID"
+// @Success 200 {object} map[string]interface{} "tools list"
+// @Failure 404 {object} ErrorResponse "Session not found"
+// @Router /conversations/{id}/tools [get]
+func (h *ConversationHandler) GetTools(c *fiber.Ctx) error {
+	sessionID := strings.Clone(c.Params("id"))
+	tools, ok := h.agentManager.GetSessionTools(sessionID)
+	if !ok {
+		appErr := apperrors.NewNotFoundError("session", sessionID)
+		return c.Status(apperrors.HTTPStatus(appErr)).JSON(apperrors.ToResponse(appErr))
+	}
+	return c.JSON(fiber.Map{"tools": tools, "count": len(tools)})
 }
 
 // ExecuteTaskRequest represents the request body for starting autonomous execution
@@ -219,7 +272,7 @@ type ExecuteTaskRequest struct {
 // @Success 201 {object} map[string]interface{} "Task created"
 // @Router /sessions/{id}/execute [post]
 func (h *ConversationHandler) ExecuteTask(c *fiber.Ctx) error {
-	sessionID := c.Params("id")
+	sessionID := strings.Clone(c.Params("id"))
 
 	var req ExecuteTaskRequest
 	if err := c.BodyParser(&req); err != nil || req.Task == "" {
@@ -234,64 +287,11 @@ func (h *ConversationHandler) ExecuteTask(c *fiber.Ctx) error {
 		return c.Status(apperrors.HTTPStatus(appErr)).JSON(apperrors.ToResponse(appErr))
 	}
 
-	// Look up BYOK key
-	ownerID := "default"
-	userKey, err := h.billingRepo.GetAPIKey(c.Context(), ownerID, session.ModelProvider)
-	if err != nil || userKey == nil {
-		return c.Status(401).JSON(ErrorResponse{
-			Error: fmt.Sprintf("No API key registered for %s", session.ModelProvider),
-			Code:  "API_KEY_REQUIRED",
-		})
-	}
-
-	apiKey := ""
-	if crypto.IsInitialized() {
-		var decryptErr error
-		apiKey, decryptErr = crypto.Decrypt(userKey.EncryptedKey)
-		if decryptErr != nil {
-			return c.Status(401).JSON(ErrorResponse{Error: "Failed to decrypt API key", Code: "INVALID_API_KEY"})
-		}
-	} else {
-		return c.Status(500).JSON(ErrorResponse{Error: "Encryption not configured", Code: "INTERNAL_ERROR"})
-	}
-
-	// Create LLM model
-	llmModel, err := agentpkg.CreateModel(agentpkg.ModelRequest{
-		Provider:  session.ModelProvider,
-		ModelName: session.ModelName,
-		APIKey:    apiKey,
-	})
-	if err != nil {
-		return c.Status(500).JSON(ErrorResponse{Error: "Failed to create LLM model", Code: "INTERNAL_ERROR"})
-	}
-
-	// Get pricing for tracking
-	pricing, _ := h.billingRepo.ListActiveModels(c.Context())
-	var modelPricing *model.ModelPricing
-	for _, p := range pricing {
-		if p.Provider == session.ModelProvider && p.ModelName == session.ModelName {
-			modelPricing = p
-			break
-		}
-	}
-	if modelPricing == nil {
-		modelPricing = &model.ModelPricing{Provider: session.ModelProvider, ModelName: session.ModelName}
-	}
-
-	// Create tracked model
-	tracked := billing.NewTrackedModel(llmModel, billing.TrackedModelOpts{
-		OwnerID:     ownerID,
-		SandboxID:   session.SandboxID,
-		SessionID:   sessionID,
-		BillingRepo: h.billingRepo,
-		Pricing:     modelPricing,
-	})
-
 	// Create unique task ID
 	taskID := uuid.New().String()
 
-	// Start execution
-	if err := h.agentManager.ExecuteTask(c.Context(), sessionID, session.SandboxID, session.AgentID, taskID, req.Task, *tracked); err != nil {
+	// Start execution via agent-worker sidecar
+	if err := h.agentManager.ExecuteTask(c.Context(), sessionID, session.SandboxID, session.AgentID, taskID, req.Task); err != nil {
 		return c.Status(409).JSON(ErrorResponse{Error: err.Error(), Code: "CONFLICT"})
 	}
 
@@ -309,7 +309,7 @@ func (h *ConversationHandler) ExecuteTask(c *fiber.Ctx) error {
 // @Success 200 {object} map[string]interface{}
 // @Router /tasks/{id}/stop [post]
 func (h *ConversationHandler) StopExecution(c *fiber.Ctx) error {
-	taskID := c.Params("id")
+	taskID := strings.Clone(c.Params("id"))
 	if err := h.agentManager.StopExecution(taskID); err != nil {
 		return c.Status(404).JSON(ErrorResponse{Error: err.Error(), Code: "NOT_FOUND"})
 	}
@@ -325,8 +325,8 @@ func (h *ConversationHandler) StopExecution(c *fiber.Ctx) error {
 // @Success 200 {object} map[string]interface{}
 // @Router /tasks/{id}/steps [get]
 func (h *ConversationHandler) GetExecutionSteps(c *fiber.Ctx) error {
-	taskID := c.Params("id")
-	afterID := c.Query("after")
+	taskID := strings.Clone(c.Params("id"))
+	afterID := strings.Clone(c.Query("after"))
 
 	stepRepo := h.agentManager.GetStepRepo()
 	if stepRepo == nil {

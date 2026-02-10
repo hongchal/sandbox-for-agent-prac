@@ -2,7 +2,10 @@ package sandbox
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"log"
 	"sync"
 	"time"
@@ -10,29 +13,32 @@ import (
 	"github.com/agent-sandbox/platform/internal/model"
 	"github.com/agent-sandbox/platform/internal/repository"
 	"github.com/google/uuid"
+	"k8s.io/client-go/tools/remotecommand"
 )
 
 // Manager manages sandbox instances with K8s and database support
 type Manager struct {
-	repo      *repository.SandboxRepository
-	k8s       *K8sClient
-	k8sConfig *K8sConfig
-	useK8s    bool
-	cache     map[string]*model.Sandbox // In-memory cache for quick lookups
-	mu        sync.RWMutex
+	repo           *repository.SandboxRepository
+	k8s            *K8sClient
+	k8sConfig      *K8sConfig
+	useK8s         bool
+	cache          map[string]*model.Sandbox // In-memory cache for quick lookups
+	callbackTokens map[string]string         // sandboxID -> callback token (for verifying agent-worker callbacks)
+	mu             sync.RWMutex
 }
 
 // NewManager creates a new sandbox manager
 func NewManager() *Manager {
 	return &Manager{
-		cache: make(map[string]*model.Sandbox),
+		cache:          make(map[string]*model.Sandbox),
+		callbackTokens: make(map[string]string),
 	}
 }
 
 // NewManagerWithK8s creates a manager with K8s support
 func NewManagerWithK8s(config *K8sConfig) (*Manager, error) {
 	m := NewManager()
-	
+
 	if IsK8sAvailable() {
 		k8sClient, err := NewK8sClient(config)
 		if err != nil {
@@ -43,7 +49,7 @@ func NewManagerWithK8s(config *K8sConfig) (*Manager, error) {
 			m.k8sConfig = config
 			m.useK8s = true
 			log.Println("K8s available - using Kata Containers for sandbox isolation")
-			
+
 			// Ensure namespace exists
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -54,7 +60,7 @@ func NewManagerWithK8s(config *K8sConfig) (*Manager, error) {
 	} else {
 		log.Println("K8s not available - using simulated sandbox mode")
 	}
-	
+
 	return m, nil
 }
 
@@ -68,19 +74,45 @@ func NewManagerWithRepo(repo *repository.SandboxRepository, k8sConfig *K8sConfig
 	return m, nil
 }
 
-// CreateSandbox creates a new sandbox instance
-func (m *Manager) CreateSandbox(ctx context.Context, agentID string) (*model.Sandbox, error) {
+// ResourceOptions holds optional resource limits for a sandbox
+type ResourceOptions struct {
+	CPULimit     string // e.g. "1", "2", "0.5"
+	MemoryLimit  string // e.g. "512Mi", "1Gi", "2Gi"
+	StorageLimit string // e.g. "1Gi", "5Gi", "10Gi"
+}
+
+// CreateSandbox creates a new sandbox instance with optional resource limits
+func (m *Manager) CreateSandbox(ctx context.Context, agentID string, opts *ResourceOptions) (*model.Sandbox, error) {
 	if agentID == "" {
 		return nil, fmt.Errorf("agent ID is required")
 	}
 
+	// Apply defaults if not specified
+	cpuLimit := "1"
+	memoryLimit := "512Mi"
+	storageLimit := "1Gi"
+	if opts != nil {
+		if opts.CPULimit != "" {
+			cpuLimit = opts.CPULimit
+		}
+		if opts.MemoryLimit != "" {
+			memoryLimit = opts.MemoryLimit
+		}
+		if opts.StorageLimit != "" {
+			storageLimit = opts.StorageLimit
+		}
+	}
+
 	sandbox := &model.Sandbox{
-		ID:        uuid.New().String(),
-		AgentID:   agentID,
-		OwnerID:   nil,
-		Status:    model.SandboxStatusCreating,
-		CreatedAt: time.Now(),
-		UpdatedAt: time.Now(),
+		ID:           uuid.New().String(),
+		AgentID:      agentID,
+		OwnerID:      nil,
+		Status:       model.SandboxStatusCreating,
+		CPULimit:     cpuLimit,
+		MemoryLimit:  memoryLimit,
+		StorageLimit: storageLimit,
+		CreatedAt:    time.Now(),
+		UpdatedAt:    time.Now(),
 	}
 
 	// Save to database if repository is available
@@ -101,19 +133,46 @@ func (m *Manager) CreateSandbox(ctx context.Context, agentID string) (*model.San
 	return sandbox, nil
 }
 
+// generateCallbackToken creates a cryptographically secure random token.
+func generateCallbackToken() (string, error) {
+	b := make([]byte, 32) // 256-bit token
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("failed to generate callback token: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+
 // initializeSandbox initializes the sandbox (K8s Pod or simulated)
 func (m *Manager) initializeSandbox(sandbox *model.Sandbox) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	if m.useK8s {
-		// Create Pod with Kata runtime
-		env := map[string]string{
-			"SANDBOX_ID": sandbox.ID,
-			"AGENT_ID":   sandbox.AgentID,
+		// Generate callback token for this sandbox
+		callbackToken, err := generateCallbackToken()
+		if err != nil {
+			log.Printf("Failed to generate callback token for sandbox %s: %v", sandbox.ID, err)
+			m.updateStatus(ctx, sandbox.ID, model.SandboxStatusStopped)
+			return
 		}
 
-		err := m.k8s.CreateSandboxPod(ctx, sandbox.ID, sandbox.AgentID, env)
+		// Store token in memory for validation
+		m.mu.Lock()
+		m.callbackTokens[sandbox.ID] = callbackToken
+		m.mu.Unlock()
+
+		// Create Pod with Kata runtime - include callback token as env var
+		env := map[string]string{
+			"SANDBOX_ID":     sandbox.ID,
+			"AGENT_ID":       sandbox.AgentID,
+			"CALLBACK_TOKEN": callbackToken,
+		}
+
+		err = m.k8s.CreateSandboxPod(ctx, sandbox.ID, sandbox.AgentID, env, &PodResourceOpts{
+			CPULimit:     sandbox.CPULimit,
+			MemoryLimit:  sandbox.MemoryLimit,
+			StorageLimit: sandbox.StorageLimit,
+		})
 		if err != nil {
 			log.Printf("Failed to create K8s pod for sandbox %s: %v", sandbox.ID, err)
 			m.updateStatus(ctx, sandbox.ID, model.SandboxStatusStopped)
@@ -259,9 +318,10 @@ func (m *Manager) DeleteSandbox(ctx context.Context, id string) error {
 		}
 	}
 
-	// Remove from cache
+	// Remove from cache and token store
 	m.mu.Lock()
 	delete(m.cache, id)
+	delete(m.callbackTokens, id)
 	m.mu.Unlock()
 
 	// Remove from database
@@ -293,6 +353,45 @@ func (m *Manager) ExecInSandbox(ctx context.Context, id string, command []string
 	return fmt.Sprintf("Simulated execution of: %v", command), nil
 }
 
+// ExecInteractive opens an interactive shell session to the sandbox pod.
+func (m *Manager) ExecInteractive(ctx context.Context, id string, stdin io.Reader, stdout, stderr io.Writer, tszQueue remotecommand.TerminalSizeQueue) error {
+	sandbox, err := m.GetSandbox(id)
+	if err != nil {
+		return err
+	}
+	if sandbox.Status != model.SandboxStatusRunning && sandbox.Status != model.SandboxStatusOwned {
+		return fmt.Errorf("sandbox is not running")
+	}
+	if !m.useK8s {
+		return fmt.Errorf("interactive exec not supported in simulated mode")
+	}
+	return m.k8s.ExecInteractive(ctx, id, stdin, stdout, stderr, tszQueue)
+}
+
+// ExposePort exposes a sandbox pod port via NodePort Service.
+func (m *Manager) ExposePort(ctx context.Context, id string, port int) (*PortForwardInfo, error) {
+	if !m.useK8s {
+		return nil, fmt.Errorf("port forwarding not supported in simulated mode")
+	}
+	return m.k8s.ExposePort(ctx, id, port)
+}
+
+// UnexposePort removes a port exposure for a sandbox.
+func (m *Manager) UnexposePort(ctx context.Context, id string, port int) error {
+	if !m.useK8s {
+		return fmt.Errorf("port forwarding not supported in simulated mode")
+	}
+	return m.k8s.UnexposePort(ctx, id, port)
+}
+
+// ListExposedPorts returns all exposed ports for a sandbox.
+func (m *Manager) ListExposedPorts(ctx context.Context, id string) ([]PortForwardInfo, error) {
+	if !m.useK8s {
+		return nil, nil
+	}
+	return m.k8s.ListExposedPorts(ctx, id)
+}
+
 // GetSandboxLogs retrieves logs from a sandbox
 func (m *Manager) GetSandboxLogs(ctx context.Context, id string, tail int) (string, error) {
 	_, err := m.GetSandbox(id)
@@ -314,4 +413,20 @@ func (m *Manager) GetPodStatus(ctx context.Context, id string) (string, error) {
 		return m.k8s.GetPodStatus(ctx, id)
 	}
 	return "simulated", nil
+}
+
+// ValidateCallbackToken checks if the given token matches the one issued for the sandbox.
+func (m *Manager) ValidateCallbackToken(sandboxID, token string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	expected, exists := m.callbackTokens[sandboxID]
+	if !exists {
+		return false
+	}
+	return expected == token
+}
+
+// GetK8sClient returns the underlying K8s client (may be nil if K8s is not available).
+func (m *Manager) GetK8sClient() *K8sClient {
+	return m.k8s
 }

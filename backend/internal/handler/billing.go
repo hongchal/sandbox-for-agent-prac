@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -143,6 +144,44 @@ func (h *BillingHandler) GetUsage(c *fiber.Ctx) error {
 		"total_cost":          totalCost,
 		"total_input_tokens":  totalInput,
 		"total_output_tokens": totalOutput,
+		"period_start":        from,
+		"period_end":          to,
+	})
+}
+
+// GetSandboxUsage returns usage summary for a specific sandbox
+func (h *BillingHandler) GetSandboxUsage(c *fiber.Ctx) error {
+	sandboxID := strings.Clone(c.Params("id"))
+	if sandboxID == "" {
+		return c.Status(400).JSON(fiber.Map{"error": "sandbox ID is required"})
+	}
+
+	period := c.Query("period", "monthly")
+	var from, to time.Time
+	now := time.Now()
+	if period == "daily" {
+		from = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+		to = from.AddDate(0, 0, 1)
+	} else if period == "all" {
+		from = time.Date(2020, 1, 1, 0, 0, 0, 0, now.Location())
+		to = now.AddDate(1, 0, 0)
+	} else {
+		from = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+		to = from.AddDate(0, 1, 0)
+	}
+
+	totalCost, totalInput, totalOutput, err := h.billingRepo.GetSandboxUsageSummary(c.Context(), sandboxID, from, to)
+	if err != nil {
+		appErr := apperrors.NewInternalError("failed to get sandbox usage", err)
+		return c.Status(apperrors.HTTPStatus(appErr)).JSON(apperrors.ToResponse(appErr))
+	}
+
+	return c.JSON(fiber.Map{
+		"sandbox_id":          sandboxID,
+		"total_cost":          totalCost,
+		"total_input_tokens":  totalInput,
+		"total_output_tokens": totalOutput,
+		"period":              period,
 		"period_start":        from,
 		"period_end":          to,
 	})

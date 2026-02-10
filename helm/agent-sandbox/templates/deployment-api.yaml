@@ -18,6 +18,10 @@ spec:
         app.kubernetes.io/component: api-server
     spec:
       serviceAccountName: {{ include "agent-sandbox.serviceAccountName" . }}
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       initContainers:
@@ -28,7 +32,7 @@ spec:
         - name: api-server
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
-          image: "{{ .Values.apiServer.image.repository }}:{{ .Values.apiServer.image.tag }}"
+          image: "{{ include "agent-sandbox.image" (dict "registry" .Values.global.registry "repository" .Values.apiServer.image.repository "tag" .Values.apiServer.image.tag) }}"
           imagePullPolicy: {{ .Values.apiServer.image.pullPolicy }}
           ports:
             - name: http
@@ -51,7 +55,9 @@ spec:
             - name: SANDBOX_RUNTIME_CLASS
               value: {{ .Values.sandbox.runtimeClass }}
             - name: SANDBOX_DEFAULT_IMAGE
-              value: {{ .Values.sandbox.defaultImage }}
+              value: "{{ include "agent-sandbox.sandboxImage" . }}"
+            - name: SANDBOX_AGENT_WORKER_IMAGE
+              value: "{{ .Values.sandbox.agentWorkerImage }}:{{ .Values.sandbox.agentWorkerImageTag }}"
           {{- with .Values.healthCheck.livenessProbe }}
           livenessProbe:
             {{- toYaml . | nindent 12 }}
@@ -62,11 +68,3 @@ spec:
           {{- end }}
           resources:
             {{- toYaml .Values.apiServer.resources | nindent 12 }}
-          volumeMounts:
-            - name: agents-config
-              mountPath: /app/agents
-              readOnly: true
-      volumes:
-        - name: agents-config
-          configMap:
-            name: {{ include "agent-sandbox.fullname" . }}-agents

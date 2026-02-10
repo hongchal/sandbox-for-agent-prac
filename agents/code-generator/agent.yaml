@@ -4,20 +4,8 @@ description: An AI agent that generates code based on user requirements
 version: 1.0.0
 
 spec:
-  llm:
-    provider: anthropic
-    model: claude-opus-4-6
-  system_prompt: |
-    You are a code generation assistant. Your role is to:
-    - Generate high-quality code based on user requirements
-    - Follow best practices and coding standards
-    - Provide clear comments and documentation
-    - Handle edge cases appropriately
-    
-    Always generate production-ready code that is:
-    - Well-structured and maintainable
-    - Properly tested
-    - Following language-specific conventions
+  # 모델(LLM)은 사용자가 채팅 시작 시 직접 선택합니다 (BYOK).
+  # agent.yaml에서는 도구, 런타임만 정의합니다.
   tools:
     - name: read_file
       description: Read a file from the filesystem
@@ -25,10 +13,10 @@ spec:
     - name: write_file
       description: Write content to a file
       type: filesystem
-    - name: list_directory
+    - name: list_files
       description: List files in a directory
       type: filesystem
-    - name: run_command
+    - name: shell
       description: Execute a shell command
       type: shell
   runtime:

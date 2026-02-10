@@ -1,4 +1,6 @@
 # Build stage
+# NOTE: Docker build context는 프로젝트 루트여야 합니다.
+#   docker build -t api-server -f backend/Dockerfile .
 FROM golang:1.25-alpine AS builder
 
 WORKDIR /app
@@ -6,15 +8,19 @@ WORKDIR /app
 # Install dependencies
 RUN apk add --no-cache git
 
-# Copy go mod files
-COPY go.mod go.sum ./
+# Copy go mod files (backend/ 하위)
+COPY backend/go.mod backend/go.sum ./
 RUN go mod download
 
 # Copy source code
-COPY . .
+COPY backend/ .
 
 # Build the application
 RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o api-server ./cmd/api-server
+
+# Copy agent definitions from project root
+WORKDIR /agents
+COPY agents/ .
 
 # Final stage
 FROM alpine:3.19
@@ -28,6 +34,10 @@ RUN apk --no-cache add ca-certificates tzdata
 COPY --from=builder /app/api-server .
 COPY --from=builder /app/config ./config
 COPY --from=builder /app/internal/database/migrations ./internal/database/migrations
+
+# Copy agent definitions (agents/ 디렉토리를 이미지에 포함)
+# ConfigMap 없이 에이전트 정의를 직접 로드합니다.
+COPY --from=builder /agents ./agents
 
 # Create non-root user
 RUN adduser -D -g '' appuser

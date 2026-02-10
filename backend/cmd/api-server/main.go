@@ -85,17 +85,18 @@ func main() {
 
 	// Initialize K8s sandbox manager with repository
 	k8sConfig := &sandbox.K8sConfig{
-		Namespace:    getEnvOrDefault("SANDBOX_NAMESPACE", "agent-sandbox-workloads"),
-		RuntimeClass: getEnvOrDefault("SANDBOX_RUNTIME_CLASS", "kata"),
-		DefaultImage: getEnvOrDefault("SANDBOX_DEFAULT_IMAGE", "ghcr.io/agent-sandbox/agent-runtime:latest"),
-		CPULimit:     "1",
-		MemoryLimit:  "512Mi",
-		StorageLimit: "1Gi",
+		Namespace:        getEnvOrDefault("SANDBOX_NAMESPACE", "agent-sandbox-workloads"),
+		RuntimeClass:     getEnvOrDefault("SANDBOX_RUNTIME_CLASS", ""), // empty = default runtime, "kata" for production
+		DefaultImage:     getEnvOrDefault("SANDBOX_DEFAULT_IMAGE", "agent-runtime:latest"),
+		AgentWorkerImage: getEnvOrDefault("SANDBOX_AGENT_WORKER_IMAGE", "agent-worker:latest"),
+		CPULimit:         "1",
+		MemoryLimit:      "512Mi",
+		StorageLimit:     "1Gi",
 		Labels: map[string]string{
 			"app.kubernetes.io/managed-by": "agent-sandbox-platform",
 		},
 	}
-	
+
 	sandboxManager, err := sandbox.NewManagerWithRepo(sandboxRepo, k8sConfig)
 	if err != nil {
 		log.Printf("Warning: Failed to initialize K8s sandbox manager: %v", err)
@@ -108,7 +109,7 @@ func main() {
 
 	// Initialize agent manager (LangGraphGo-based)
 	stepRepo := repository.NewStepRepository(db.DB)
-	agentManager := agent.NewAgentManager(registry, sandboxManager, convRepo, billingRepo, stepRepo, pricingCache)
+	agentManager := agent.NewAgentManager(registry, sandboxManager, convRepo, billingRepo, stepRepo, taskRepo)
 
 	// Initialize repositories for agents
 	agentRepo := repository.NewAgentRepository(db.DB)
@@ -159,6 +160,19 @@ func main() {
 	sandboxes.Get("/:id", sandboxHandler.GetSandbox)
 	sandboxes.Post("/:id/claim", sandboxHandler.ClaimSandbox)
 	sandboxes.Delete("/:id", sandboxHandler.DeleteSandbox)
+	sandboxes.Get("/:id/files", sandboxHandler.ListFiles)
+	sandboxes.Get("/:id/files/content", sandboxHandler.GetFileContent)
+
+	// Port forwarding routes
+	sandboxes.Post("/:id/ports", sandboxHandler.ExposePort)
+	sandboxes.Get("/:id/ports", sandboxHandler.ListExposedPorts)
+	sandboxes.Delete("/:id/ports/:port", sandboxHandler.UnexposePort)
+	sandboxes.Get("/:id/usage", billingHandler.GetSandboxUsage)
+
+	// Terminal WebSocket route
+	termHandler := handler.NewTerminalHandler(sandboxManager)
+	sandboxes.Use("/:id/terminal", termHandler.UpgradeCheck)
+	sandboxes.Get("/:id/terminal", termHandler.HandleTerminal())
 
 	// Task routes
 	sandboxes.Post("/:id/tasks", taskHandler.CreateTask)
@@ -173,6 +187,8 @@ func main() {
 	conversations := api.Group("/conversations")
 	conversations.Post("/:id/messages", convHandler.SendMessage)
 	conversations.Get("/:id/messages", convHandler.GetMessages)
+	conversations.Get("/:id/status", convHandler.GetSessionStatus)
+	conversations.Get("/:id/tools", convHandler.GetTools)
 	conversations.Delete("/:id", convHandler.CloseConversation)
 
 	// Autonomous execution routes
@@ -191,6 +207,13 @@ func main() {
 	api.Get("/usage/limits", billingHandler.GetUsageLimits)
 	api.Put("/usage/limits", billingHandler.SetUsageLimits)
 	api.Get("/models", billingHandler.ListModels)
+
+	// Internal callback routes (called by agent-worker sidecars, NOT exposed to frontend)
+	internalHandler := handler.NewInternalHandler(stepRepo, taskRepo, convRepo, agentManager)
+	internal := app.Group("/internal")
+	internal.Use(handler.ValidateCallbackAuth(sandboxManager))
+	internal.Post("/steps", internalHandler.HandleStep)
+	internal.Post("/complete", internalHandler.HandleComplete)
 
 	// Admin routes
 	admin := api.Group("/admin")
@@ -212,8 +235,8 @@ func runMigrations(db *database.DB) error {
 	// Try multiple paths: Docker (/app/internal/...) then local dev (projectRoot/backend/internal/...)
 	projectRoot := findProjectRoot()
 	candidates := []string{
-		filepath.Join("internal", "database", "migrations"),                          // Docker: /app/internal/...
-		filepath.Join(projectRoot, "backend", "internal", "database", "migrations"),  // Local dev
+		filepath.Join("internal", "database", "migrations"),                         // Docker: /app/internal/...
+		filepath.Join(projectRoot, "backend", "internal", "database", "migrations"), // Local dev
 	}
 
 	var migrationsDir string
