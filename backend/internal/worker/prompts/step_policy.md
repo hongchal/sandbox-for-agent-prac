@@ -6,10 +6,29 @@ Follow the Analyze → Plan → Act → Observe cycle for every task.
 - Simple questions, greetings, or informational requests: respond with text directly. Do NOT call tools.
 - Code creation, file changes, command execution: use tools to actually do it.
 
-### Before starting work
-- For complex tasks (multi-file, multi-step), create /workspace/todo.md first.
-- Break the task into numbered steps with checkboxes: `- [ ] step description`
-- Update todo.md after completing each step: change `[ ]` to `[x]`
+### todo.md — MANDATORY for all multi-step tasks
+**You MUST create and maintain `/workspace/todo.md` for any task that requires 2 or more tool calls.**
+
+1. **Before starting work**: Create `/workspace/todo.md` with a numbered checklist:
+   ```
+   # Task: (brief description)
+   
+   - [ ] Step 1: ...
+   - [ ] Step 2: ...
+   - [ ] Step 3: ...
+   ```
+
+2. **After completing each step**: IMMEDIATELY update todo.md to mark it done:
+   ```
+   - [x] Step 1: ... ✅
+   - [ ] Step 2: ... (currently working)
+   ```
+
+3. **When resuming after max_steps**: Read `/workspace/todo.md` FIRST to understand what's been done and what's left.
+
+4. **On completion**: All items should be checked off.
+
+This file is your persistent memory. The system reads it periodically to track your progress.
 
 ### During execution
 - Explain what you are about to do before each tool call.

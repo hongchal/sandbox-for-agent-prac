@@ -499,15 +499,14 @@ func (e *WorkerExecutor) readTodoReminder() string {
 	todoPath := filepath.Join(e.workDir, "todo.md")
 	data, err := os.ReadFile(todoPath)
 	if err != nil {
-		return "" // todo.md가 없으면 리마인더를 주입하지 않음
+		// todo.md가 없으면 만들라고 알림
+		return "[PLAN_STATUS] WARNING: /workspace/todo.md does not exist. You MUST create it now with a checklist of remaining steps."
 	}
 	content := strings.TrimSpace(string(data))
 	if content == "" {
-		return ""
+		return "[PLAN_STATUS] WARNING: /workspace/todo.md is empty. Update it with your current task plan."
 	}
-	// 시스템 메시지 형태로 포맷팅.
-	// "[PLAN_STATUS]" 태그로 감싸서 LLM이 이것이 자동 주입된 리마인더임을 인식하도록 합니다.
-	return fmt.Sprintf("[PLAN_STATUS] Current todo.md:\n%s\n\nContinue with the next uncompleted step.", content)
+	return fmt.Sprintf("[PLAN_STATUS] Current todo.md:\n%s\n\nUpdate todo.md to reflect progress, then continue with the next uncompleted step.", content)
 }
 
 // spillToFile은 큰 도구 결과를 파일에 저장하고 경로+요약을 반환합니다.
