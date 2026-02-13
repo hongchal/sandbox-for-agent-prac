@@ -238,8 +238,9 @@ func (e *WorkerExecutor) Run(ctx context.Context, task string) (*ExecutionResult
 
 				// 파일 시스템 메모리: 결과가 크면 파일에 저장하고 LLM에는 경로만 전달
 				// Manus의 "Use the File System as External Memory" 전략
+				// 단, read_file은 에이전트가 명시적으로 파일 내용을 요청한 것이므로 잘라서는 안 됨
 				contextResult := result
-				if len(result) > 2000 && !strings.HasPrefix(result, "Error") {
+				if len(result) > 2000 && !strings.HasPrefix(result, "Error") && toolName != "read_file" {
 					contextResult = e.spillToFile(toolName, step, result)
 				}
 
@@ -281,7 +282,33 @@ func (e *WorkerExecutor) Run(ctx context.Context, task string) (*ExecutionResult
 		}, nil
 	}
 
-	return &ExecutionResult{Status: "max_steps_reached", Steps: e.maxSteps}, nil
+	// max_steps 도달: 진행 상황 요약 메시지를 생성하고 사용자에게 계속 여부를 물어봅니다.
+	summary := e.buildMaxStepsSummary()
+	e.reportStep(stepNum, "finish", nil, nil, nil, &summary, nil)
+	return &ExecutionResult{
+		Status: "max_steps_reached",
+		Output: summary,
+		Steps:  e.maxSteps,
+	}, nil
+}
+
+// buildMaxStepsSummary는 max_steps에 도달했을 때 진행 상황 요약 메시지를 생성합니다.
+// todo.md가 있으면 현재 진행 상황을 포함하고, 사용자에게 계속 여부를 물어봅니다.
+func (e *WorkerExecutor) buildMaxStepsSummary() string {
+	var sb strings.Builder
+	sb.WriteString("⚠️ **최대 실행 단계에 도달했습니다.**\n\n")
+
+	// todo.md가 있으면 현재 진행 상황 포함
+	todoPath := filepath.Join(e.workDir, "todo.md")
+	if data, err := os.ReadFile(todoPath); err == nil && len(data) > 0 {
+		sb.WriteString("### 현재 작업 진행 상황\n")
+		sb.WriteString("```\n")
+		sb.WriteString(strings.TrimSpace(string(data)))
+		sb.WriteString("\n```\n\n")
+	}
+
+	sb.WriteString("남은 작업을 계속 진행할까요?")
+	return sb.String()
 }
 
 // reportStep sends a step report to the Backend via callback.

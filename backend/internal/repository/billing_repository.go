@@ -144,6 +144,23 @@ func (r *BillingRepository) DisableModel(ctx context.Context, id string) error {
 	return err
 }
 
+// GetModelPricing retrieves pricing for a specific provider+model combination
+func (r *BillingRepository) GetModelPricing(ctx context.Context, provider, modelName string) (*model.ModelPricing, error) {
+	query := `
+		SELECT id, provider, model_name, display_name, input_per_1m_tokens, output_per_1m_tokens, is_active, updated_at
+		FROM model_pricing WHERE provider = $1 AND model_name = $2 AND is_active = true LIMIT 1
+	`
+	m := &model.ModelPricing{}
+	err := r.db.QueryRowContext(ctx, query, provider, modelName).Scan(
+		&m.ID, &m.Provider, &m.ModelName, &m.DisplayName,
+		&m.InputPer1MTokens, &m.OutputPer1MTokens, &m.IsActive, &m.UpdatedAt,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return m, err
+}
+
 func (r *BillingRepository) scanModelPricing(ctx context.Context, query string, args ...interface{}) ([]*model.ModelPricing, error) {
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {

@@ -36,6 +36,7 @@ services:
       - agent-sandbox-network
     volumes:
       - ./agents:/app/agents:ro
+      - ./skills:/app/skills:ro
 
   frontend:
     build:

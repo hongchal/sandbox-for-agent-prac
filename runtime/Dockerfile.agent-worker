@@ -1,34 +1,29 @@
 # =============================================================================
-# agent-worker Docker Image
+# agent-worker Docker Image (Python / LangGraph)
 # =============================================================================
-# Multi-stage build:
-#   Stage 1: Go builder - compiles agent-worker binary
-#   Stage 2: Runtime - extends agent-runtime with the worker binary
-#
+# Single-stage build based on agent-runtime.
 # The agent-worker runs INSIDE the sandbox pod as a sidecar container.
 # It needs the same tools as the runtime (python, node, git, etc.)
-# because it executes commands locally via os/exec.
+# because it executes commands locally via subprocess.
+#
+# v2: Rewritten from Go to Python (FastAPI + LangGraph)
 # =============================================================================
 
-# Stage 1: Build the Go binary
-FROM golang:1.25-alpine AS builder
-
-WORKDIR /app
-
-RUN apk add --no-cache git
-
-COPY backend/go.mod backend/go.sum ./
-RUN go mod download
-
-COPY backend/ .
-
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o agent-worker ./cmd/agent-worker
-
-# Stage 2: Runtime image with agent-worker binary
 FROM agent-runtime:latest
 
-# Copy the agent-worker binary
-COPY --from=builder /app/agent-worker /usr/local/bin/agent-worker
+# Switch to root for installation (agent-runtime USER is sandbox)
+USER root
+
+# Install Python dependencies for the agent-worker (system-wide, available to all users)
+COPY agent-worker/requirements.txt /opt/agent-worker/requirements.txt
+RUN pip3 install --no-cache-dir -r /opt/agent-worker/requirements.txt
+
+# Copy agent-worker source code
+COPY agent-worker/src /opt/agent-worker/src
+RUN chown -R sandbox:sandbox /opt/agent-worker
+
+# Switch back to sandbox user
+USER sandbox
 
 # Environment defaults
 ENV AGENT_WORKER_PORT=9090
@@ -37,9 +32,12 @@ ENV AGENT_WORKER_WORKDIR=/workspace
 # Expose agent-worker HTTP port
 EXPOSE 9090
 
+# Set working directory for the agent-worker module
+WORKDIR /opt/agent-worker
+
 # Health check
-HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
     CMD wget --no-verbose --tries=1 --spider http://localhost:9090/health || exit 1
 
-# Run agent-worker instead of sleep infinity
-CMD ["agent-worker"]
+# Run agent-worker with uvicorn
+CMD ["python3", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "9090"]

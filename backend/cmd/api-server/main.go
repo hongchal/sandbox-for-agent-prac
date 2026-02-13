@@ -17,6 +17,7 @@ import (
 	"github.com/agent-sandbox/platform/internal/handler"
 	"github.com/agent-sandbox/platform/internal/repository"
 	"github.com/agent-sandbox/platform/internal/sandbox"
+	"github.com/agent-sandbox/platform/internal/skill"
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/cors"
 	"github.com/gofiber/fiber/v2/middleware/logger"
@@ -114,6 +115,17 @@ func main() {
 	// Initialize repositories for agents
 	agentRepo := repository.NewAgentRepository(db.DB)
 
+	// Initialize skill system
+	skillsDir := filepath.Join(projectRoot, "skills")
+	if _, err := os.Stat(skillsDir); err != nil {
+		// Try Docker path
+		if _, err := os.Stat("skills"); err == nil {
+			skillsDir = "skills"
+		}
+	}
+	skillLoader := skill.NewLoader(skillsDir)
+	skillRepo := repository.NewSkillRepository(db.DB)
+
 	// Initialize handlers with dependencies
 	agentHandler := handler.NewAgentHandler(registry, agentRepo)
 	sandboxHandler := handler.NewSandboxHandler(sandboxManager)
@@ -122,9 +134,17 @@ func main() {
 	billingHandler := handler.NewBillingHandler(billingRepo)
 	adminHandler := handler.NewAdminHandler(billingRepo, pricingCache)
 
+	// Skill handler — uses K8sClient as installer if available
+	var skillInstaller handler.SkillInstaller
+	if k8sClient := sandboxManager.GetK8sClient(); k8sClient != nil {
+		skillInstaller = k8sClient
+	}
+	skillHandler := handler.NewSkillHandler(skillLoader, skillRepo, skillInstaller)
+
 	// Create Fiber app
 	app := fiber.New(fiber.Config{
-		AppName: "Agent Sandbox Platform",
+		AppName:   "Agent Sandbox Platform",
+		BodyLimit: 16 * 1024 * 1024, // 16MB — agent callbacks can include large tool outputs
 	})
 
 	// Middleware
@@ -162,12 +182,18 @@ func main() {
 	sandboxes.Delete("/:id", sandboxHandler.DeleteSandbox)
 	sandboxes.Get("/:id/files", sandboxHandler.ListFiles)
 	sandboxes.Get("/:id/files/content", sandboxHandler.GetFileContent)
+	sandboxes.Get("/:id/files/download", sandboxHandler.DownloadFile)
 
 	// Port forwarding routes
 	sandboxes.Post("/:id/ports", sandboxHandler.ExposePort)
 	sandboxes.Get("/:id/ports", sandboxHandler.ListExposedPorts)
 	sandboxes.Delete("/:id/ports/:port", sandboxHandler.UnexposePort)
 	sandboxes.Get("/:id/usage", billingHandler.GetSandboxUsage)
+
+	// Skill routes
+	sandboxes.Get("/:id/skills", skillHandler.ListSandboxSkills)
+	sandboxes.Post("/:id/skills", skillHandler.InstallSkill)
+	sandboxes.Delete("/:id/skills/:name", skillHandler.RemoveSkill)
 
 	// Terminal WebSocket route
 	termHandler := handler.NewTerminalHandler(sandboxManager)
@@ -207,9 +233,10 @@ func main() {
 	api.Get("/usage/limits", billingHandler.GetUsageLimits)
 	api.Put("/usage/limits", billingHandler.SetUsageLimits)
 	api.Get("/models", billingHandler.ListModels)
+	api.Get("/skills", skillHandler.ListAvailableSkills)
 
 	// Internal callback routes (called by agent-worker sidecars, NOT exposed to frontend)
-	internalHandler := handler.NewInternalHandler(stepRepo, taskRepo, convRepo, agentManager)
+	internalHandler := handler.NewInternalHandler(stepRepo, taskRepo, convRepo, billingRepo, sandboxRepo, agentManager)
 	internal := app.Group("/internal")
 	internal.Use(handler.ValidateCallbackAuth(sandboxManager))
 	internal.Post("/steps", internalHandler.HandleStep)

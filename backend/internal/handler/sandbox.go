@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -306,6 +307,71 @@ func (h *SandboxHandler) GetFileContent(c *fiber.Ctx) error {
 		"path":    filePath,
 		"content": content,
 	})
+}
+
+// DownloadFile downloads a file from the sandbox as a binary response.
+// GET /api/v1/sandboxes/:id/files/download?path=/workspace/result.pdf
+func (h *SandboxHandler) DownloadFile(c *fiber.Ctx) error {
+	ctx, cancel := context.WithTimeout(c.UserContext(), 30*time.Second)
+	defer cancel()
+
+	id := strings.Clone(c.Params("id"))
+	if id == "" {
+		appErr := errors.NewInvalidInputError("sandbox ID is required")
+		return c.Status(errors.HTTPStatus(appErr)).JSON(errors.ToResponse(appErr))
+	}
+
+	filePath := c.Query("path")
+	if filePath == "" {
+		appErr := errors.NewInvalidInputError("path query parameter is required")
+		return c.Status(errors.HTTPStatus(appErr)).JSON(errors.ToResponse(appErr))
+	}
+
+	// Security: path must be under /workspace and not contain ..
+	cleanPath := filepath.Clean(filePath)
+	if !strings.HasPrefix(cleanPath, "/workspace/") {
+		appErr := errors.NewInvalidInputError("path must be under /workspace/")
+		return c.Status(errors.HTTPStatus(appErr)).JSON(errors.ToResponse(appErr))
+	}
+
+	data, filename, err := h.manager.DownloadFile(ctx, id, cleanPath)
+	if err != nil {
+		appErr := errors.ToAppError(err, errors.ErrorCodeNotFound, "file not found or not readable")
+		return c.Status(errors.HTTPStatus(appErr)).JSON(errors.ToResponse(appErr))
+	}
+
+	// Determine Content-Type (basic detection)
+	contentType := "application/octet-stream"
+	lower := strings.ToLower(filename)
+	switch {
+	case strings.HasSuffix(lower, ".pdf"):
+		contentType = "application/pdf"
+	case strings.HasSuffix(lower, ".png"):
+		contentType = "image/png"
+	case strings.HasSuffix(lower, ".jpg") || strings.HasSuffix(lower, ".jpeg"):
+		contentType = "image/jpeg"
+	case strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm"):
+		contentType = "text/html"
+	case strings.HasSuffix(lower, ".json"):
+		contentType = "application/json"
+	case strings.HasSuffix(lower, ".txt") || strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".csv"):
+		contentType = "text/plain"
+	case strings.HasSuffix(lower, ".zip"):
+		contentType = "application/zip"
+	case strings.HasSuffix(lower, ".pptx"):
+		contentType = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+	case strings.HasSuffix(lower, ".docx"):
+		contentType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	case strings.HasSuffix(lower, ".xlsx"):
+		contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	}
+
+	// Set response headers for file download
+	c.Set("Content-Type", contentType)
+	c.Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(cleanPath)))
+	c.Set("Content-Length", fmt.Sprintf("%d", len(data)))
+
+	return c.Send(data)
 }
 
 // ExposePort creates a NodePort Service to expose a sandbox pod's port

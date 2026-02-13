@@ -101,11 +101,11 @@ func (r *ConversationRepository) SaveMessage(ctx context.Context, msg *model.Con
 	tokenUsageJSON, _ := json.Marshal(msg.TokenUsage)
 
 	query := `
-		INSERT INTO conversation_messages (id, session_id, role, content, tool_calls, token_usage, cost, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO conversation_messages (id, session_id, task_id, role, content, tool_calls, token_usage, cost, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 	`
 	_, err := r.db.ExecContext(ctx, query,
-		msg.ID, msg.SessionID, msg.Role, msg.Content,
+		msg.ID, msg.SessionID, msg.TaskID, msg.Role, msg.Content,
 		toolCallsJSON, tokenUsageJSON, msg.Cost, msg.CreatedAt,
 	)
 	return err
@@ -114,7 +114,7 @@ func (r *ConversationRepository) SaveMessage(ctx context.Context, msg *model.Con
 // GetMessages retrieves all messages for a session
 func (r *ConversationRepository) GetMessages(ctx context.Context, sessionID string) ([]*model.ConversationMessage, error) {
 	query := `
-		SELECT id, session_id, role, content, tool_calls, token_usage, cost, created_at
+		SELECT id, session_id, task_id, role, content, tool_calls, token_usage, cost, created_at
 		FROM conversation_messages WHERE session_id = $1 ORDER BY created_at ASC
 	`
 	return r.scanMessages(ctx, query, sessionID)
@@ -123,7 +123,7 @@ func (r *ConversationRepository) GetMessages(ctx context.Context, sessionID stri
 // GetRecentMessages retrieves the most recent messages for a session
 func (r *ConversationRepository) GetRecentMessages(ctx context.Context, sessionID string, limit int) ([]*model.ConversationMessage, error) {
 	query := `
-		SELECT id, session_id, role, content, tool_calls, token_usage, cost, created_at
+		SELECT id, session_id, task_id, role, content, tool_calls, token_usage, cost, created_at
 		FROM conversation_messages WHERE session_id = $1 ORDER BY created_at DESC LIMIT $2
 	`
 	return r.scanMessages(ctx, query, sessionID, limit)
@@ -163,7 +163,7 @@ func (r *ConversationRepository) scanMessages(ctx context.Context, query string,
 	for rows.Next() {
 		m := &model.ConversationMessage{}
 		var toolCallsJSON, tokenUsageJSON []byte
-		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content,
+		if err := rows.Scan(&m.ID, &m.SessionID, &m.TaskID, &m.Role, &m.Content,
 			&toolCallsJSON, &tokenUsageJSON, &m.Cost, &m.CreatedAt); err != nil {
 			return nil, err
 		}

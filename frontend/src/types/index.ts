@@ -76,6 +76,7 @@ export interface ConversationSession {
 export interface ConversationMessage {
   id: string;
   session_id: string;
+  task_id?: string;
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
   tool_calls?: ToolCallInfo[];
@@ -144,6 +145,14 @@ export interface ExecutionStep {
   content?: string;
   duration_ms?: number;
   created_at: string;
+}
+
+// Skill types
+export interface SkillInfo {
+  name: string;
+  description: string;
+  installed: boolean;
+  status?: 'installing' | 'installed' | 'failed';
 }
 
 // API response types

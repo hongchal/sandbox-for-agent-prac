@@ -154,6 +154,7 @@ type ConversationSession struct {
 type ConversationMessage struct {
 	ID         string                 `json:"id" db:"id"`
 	SessionID  string                 `json:"session_id" db:"session_id"`
+	TaskID     *string                `json:"task_id,omitempty" db:"task_id"`
 	Role       string                 `json:"role" db:"role"`
 	Content    string                 `json:"content" db:"content"`
 	ToolCalls  map[string]interface{} `json:"tool_calls,omitempty" db:"tool_calls"`
@@ -201,6 +202,33 @@ type UsageRecord struct {
 	OutputTokens int         `json:"output_tokens" db:"output_tokens"`
 	Cost         float64     `json:"cost" db:"cost"`
 	CreatedAt    time.Time   `json:"created_at" db:"created_at"`
+}
+
+// --- Skills ---
+
+// SkillStatus represents the installation status of a skill
+type SkillInstallStatus string
+
+const (
+	SkillStatusInstalling SkillInstallStatus = "installing"
+	SkillStatusInstalled  SkillInstallStatus = "installed"
+	SkillStatusFailed     SkillInstallStatus = "failed"
+)
+
+// SkillDefinition represents an available skill (loaded from skills/ directory)
+type SkillDefinition struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Path        string `json:"-"` // Filesystem path (not exposed to API)
+}
+
+// SandboxSkill represents a skill installed in a sandbox
+type SandboxSkill struct {
+	ID          string             `json:"id" db:"id"`
+	SandboxID   string             `json:"sandbox_id" db:"sandbox_id"`
+	SkillName   string             `json:"skill_name" db:"skill_name"`
+	Status      SkillInstallStatus `json:"status" db:"status"`
+	InstalledAt time.Time          `json:"installed_at" db:"installed_at"`
 }
 
 // UsageLimit represents a configurable usage limit
