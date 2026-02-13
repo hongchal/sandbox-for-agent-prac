@@ -2,7 +2,7 @@ import type {
   Agent, Sandbox, Task, ErrorResponse,
   ConversationSession, ConversationMessage,
   UserAPIKey, ModelPricing, UsageSummary, UsageLimit,
-  ExecutionStep,
+  ExecutionStep, SkillInfo,
 } from '../types';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api/v1';
@@ -296,6 +296,56 @@ export async function unexposePort(sandboxId: string, port: number): Promise<voi
 
 export async function listExposedPorts(sandboxId: string): Promise<PortForwardInfo[]> {
   return request(`/sandboxes/${sandboxId}/ports`);
+}
+
+// --- Skills ---
+
+export async function listAvailableSkills(): Promise<{ skills: SkillInfo[] }> {
+  return request('/skills');
+}
+
+export async function listSandboxSkills(sandboxId: string): Promise<{ skills: SkillInfo[] }> {
+  return request(`/sandboxes/${sandboxId}/skills`);
+}
+
+export async function installSkill(sandboxId: string, skillName: string): Promise<{ message: string; skill: SkillInfo }> {
+  return request(`/sandboxes/${sandboxId}/skills`, {
+    method: 'POST',
+    body: JSON.stringify({ skill_name: skillName }),
+  });
+}
+
+export async function removeSkill(sandboxId: string, skillName: string): Promise<{ message: string }> {
+  return request(`/sandboxes/${sandboxId}/skills/${encodeURIComponent(skillName)}`, { method: 'DELETE' });
+}
+
+// --- File Download ---
+
+export async function downloadFile(sandboxId: string, filePath: string): Promise<void> {
+  const url = `/api/v1/sandboxes/${sandboxId}/files/download?path=${encodeURIComponent(filePath)}`;
+  const res = await fetch(url);
+  if (!res.ok) {
+    // Try to parse server error message
+    let errorMsg = res.statusText;
+    try {
+      const errBody = await res.json();
+      errorMsg = errBody.error || errBody.message || errorMsg;
+    } catch {
+      // Response wasn't JSON, use statusText
+    }
+    throw new Error(`Download failed: ${errorMsg}`);
+  }
+  const blob = await res.blob();
+  const filename = filePath.split('/').pop() || 'download';
+
+  // Create a temporary download link and click it
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(a.href);
 }
 
 // Health check

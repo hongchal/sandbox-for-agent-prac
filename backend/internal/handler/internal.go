@@ -25,15 +25,26 @@ type InternalHandler struct {
 	stepRepo     *repository.StepRepository
 	taskRepo     *repository.TaskRepository
 	convRepo     *repository.ConversationRepository
+	billingRepo  *repository.BillingRepository
+	sandboxRepo  *repository.SandboxRepository
 	agentManager AgentManagerInterface
 }
 
 // NewInternalHandler creates a new internal handler.
-func NewInternalHandler(stepRepo *repository.StepRepository, taskRepo *repository.TaskRepository, convRepo *repository.ConversationRepository, agentMgr AgentManagerInterface) *InternalHandler {
+func NewInternalHandler(
+	stepRepo *repository.StepRepository,
+	taskRepo *repository.TaskRepository,
+	convRepo *repository.ConversationRepository,
+	billingRepo *repository.BillingRepository,
+	sandboxRepo *repository.SandboxRepository,
+	agentMgr AgentManagerInterface,
+) *InternalHandler {
 	return &InternalHandler{
 		stepRepo:     stepRepo,
 		taskRepo:     taskRepo,
 		convRepo:     convRepo,
+		billingRepo:  billingRepo,
+		sandboxRepo:  sandboxRepo,
 		agentManager: agentMgr,
 	}
 }
@@ -59,6 +70,11 @@ type CompleteCallbackRequest struct {
 	Response   string `json:"response"`
 	TotalSteps int    `json:"total_steps"`
 	Error      string `json:"error,omitempty"`
+	// Token usage (accumulated across all LLM calls in this task)
+	InputTokens  int    `json:"input_tokens,omitempty"`
+	OutputTokens int    `json:"output_tokens,omitempty"`
+	Provider     string `json:"provider,omitempty"`
+	Model        string `json:"model,omitempty"`
 }
 
 // HandleStep saves an execution step reported by the agent-worker.
@@ -129,19 +145,37 @@ func (h *InternalHandler) HandleComplete(c *fiber.Ctx) error {
 		c.Context().Logger().Printf("Warning: failed to update task status: %v", err)
 	}
 
-	// 2. Save assistant message to conversation
-	if req.SessionID != "" && req.Response != "" {
-		response := req.Response
-		if req.Status != "completed" {
-			response = "[" + req.Status + "] " + response
+	// 2. Save assistant message to conversation (최종 응답만 저장, 실행 과정은 execution_steps 테이블에 별도 보관)
+	if req.SessionID != "" {
+		var response string
+
+		switch {
+		case req.Status == "completed" && req.Response != "":
+			response = req.Response
+		case req.Status == "interrupted":
+			if req.Response != "" {
+				response = "⏹ " + req.Response
+			} else {
+				response = "⏹ 작업이 사용자에 의해 중단되었습니다."
+			}
+		case req.Status == "max_steps_reached" && req.Response != "":
+			response = req.Response
+		case req.Error != "":
+			response = "❌ 실행 중 오류가 발생했습니다: " + req.Error
+		default:
+			response = req.Response
 		}
-		msg := &model.ConversationMessage{
-			SessionID: req.SessionID,
-			Role:      "assistant",
-			Content:   response,
-		}
-		if err := h.convRepo.SaveMessage(c.Context(), msg); err != nil {
-			c.Context().Logger().Printf("Warning: failed to save assistant message: %v", err)
+
+		if response != "" {
+			msg := &model.ConversationMessage{
+				SessionID: req.SessionID,
+				TaskID:    &req.TaskID,
+				Role:      "assistant",
+				Content:   response,
+			}
+			if err := h.convRepo.SaveMessage(c.Context(), msg); err != nil {
+				c.Context().Logger().Printf("Warning: failed to save assistant message: %v", err)
+			}
 		}
 	}
 
@@ -150,18 +184,41 @@ func (h *InternalHandler) HandleComplete(c *fiber.Ctx) error {
 		h.agentManager.ClearTaskID(req.SessionID)
 	}
 
-	// 4. Save an error message if the task failed
-	if req.Error != "" && req.SessionID != "" {
-		errContent := "실행 중 오류가 발생했습니다: " + req.Error
-		// Only save if we didn't already save a response above
-		if req.Response == "" {
-			msg := &model.ConversationMessage{
-				SessionID: req.SessionID,
-				Role:      "assistant",
-				Content:   errContent,
+	// 4. Record token usage for billing/analytics
+	if h.billingRepo != nil && (req.InputTokens > 0 || req.OutputTokens > 0) {
+		sandboxID := strings.TrimSpace(c.Get("X-Sandbox-ID"))
+		ownerID := ""
+
+		// Resolve owner from sandbox
+		if sandboxID != "" && h.sandboxRepo != nil {
+			sandbox, err := h.sandboxRepo.GetByID(c.Context(), sandboxID)
+			if err == nil && sandbox != nil && sandbox.OwnerID != nil {
+				ownerID = *sandbox.OwnerID
 			}
-			_ = h.convRepo.SaveMessage(c.Context(), msg)
 		}
+
+		// Calculate cost using model pricing
+		var cost float64
+		if req.Provider != "" && req.Model != "" {
+			pricing, err := h.billingRepo.GetModelPricing(c.Context(), req.Provider, req.Model)
+			if err == nil && pricing != nil {
+				cost = float64(req.InputTokens)/1_000_000.0*pricing.InputPer1MTokens +
+					float64(req.OutputTokens)/1_000_000.0*pricing.OutputPer1MTokens
+			}
+		}
+
+		record := &model.UsageRecord{
+			SessionID:    req.SessionID,
+			SandboxID:    sandboxID,
+			OwnerID:      ownerID,
+			Provider:     req.Provider,
+			Model:        req.Model,
+			BillingMode:  model.BillingModeBYOK,
+			InputTokens:  req.InputTokens,
+			OutputTokens: req.OutputTokens,
+			Cost:         cost,
+		}
+		go h.billingRepo.RecordUsage(c.Context(), record)
 	}
 
 	return c.JSON(fiber.Map{"status": "ok"})

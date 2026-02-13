@@ -22,6 +22,10 @@ RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o api-server ./cmd/
 WORKDIR /agents
 COPY agents/ .
 
+# Copy skills definitions from project root
+WORKDIR /skills
+COPY skills/ .
+
 # Final stage
 FROM alpine:3.19
 
@@ -36,8 +40,10 @@ COPY --from=builder /app/config ./config
 COPY --from=builder /app/internal/database/migrations ./internal/database/migrations
 
 # Copy agent definitions (agents/ 디렉토리를 이미지에 포함)
-# ConfigMap 없이 에이전트 정의를 직접 로드합니다.
 COPY --from=builder /agents ./agents
+
+# Copy skills definitions (skills/ 디렉토리를 이미지에 포함)
+COPY --from=builder /skills ./skills
 
 # Create non-root user
 RUN adduser -D -g '' appuser

@@ -1,9 +1,9 @@
-import { useEffect, useState, useRef, lazy, Suspense } from 'react';
+import { useEffect, useState, useRef, useCallback, lazy, Suspense } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft, CheckCircle, Clock, Key, MessageSquare, Play,
   RefreshCw, Send, Square, Terminal as TerminalIcon, XCircle, BarChart3, FolderOpen,
-  File, Folder, ChevronRight, Monitor, Loader2,
+  File, Folder, ChevronRight, Monitor, Loader2, Puzzle, Download, Trash2,
 } from 'lucide-react';
 
 const SandboxTerminal = lazy(() => import('../components/Terminal'));
@@ -12,15 +12,16 @@ import ToolStep from '../components/ToolStep';
 import {
   getSandbox, getTasks, createTask, claimSandbox, getTaskLogs,
   getConversations, createConversation, sendMessage, getMessages, getModels,
-  getUsage, getSandboxUsage, executeTask, stopExecution, getExecutionSteps, getSessionStatus,
+  getUsage, getSandboxUsage, stopExecution, getExecutionSteps, getSessionStatus,
   listFiles, getFileContent, exposePort, unexposePort, listExposedPorts,
+  listSandboxSkills, installSkill, removeSkill, downloadFile,
   ApiError,
 } from '../api/client';
 import type { PortForwardInfo } from '../api/client';
 import { useToast } from '../hooks/useToast';
-import type { Sandbox, Task, ConversationSession, ConversationMessage, ModelPricing, UsageSummary, ExecutionStep } from '../types';
+import type { Sandbox, Task, ConversationSession, ConversationMessage, ModelPricing, UsageSummary, ExecutionStep, SkillInfo } from '../types';
 
-type TabId = 'chat' | 'tasks' | 'files' | 'terminal' | 'usage';
+type TabId = 'chat' | 'tasks' | 'files' | 'terminal' | 'skills' | 'usage';
 
 const statusColors: Record<string, string> = {
   pending: 'bg-yellow-500/10 text-yellow-400',
@@ -144,6 +145,7 @@ export default function SandboxDetailPage() {
     { id: 'files', label: '파일', icon: <FolderOpen className="w-4 h-4" /> },
     { id: 'terminal', label: '터미널', icon: <Monitor className="w-4 h-4" /> },
     { id: 'tasks', label: '작업', icon: <TerminalIcon className="w-4 h-4" /> },
+    { id: 'skills', label: '스킬', icon: <Puzzle className="w-4 h-4" /> },
     { id: 'usage', label: '사용량', icon: <BarChart3 className="w-4 h-4" /> },
   ];
 
@@ -187,6 +189,7 @@ export default function SandboxDetailPage() {
       {activeTab === 'files' && <FilesTab sandboxId={id!} />}
       {activeTab === 'terminal' && <TerminalTab sandboxId={id!} />}
       {activeTab === 'tasks' && <TasksTab sandboxId={id!} />}
+      {activeTab === 'skills' && <SkillsTab sandboxId={id!} />}
       {activeTab === 'usage' && <UsageTab sandboxId={id!} />}
     </div>
   );
@@ -218,15 +221,23 @@ function ChatTab({ sandboxId, activeTaskId, setActiveTaskId, sending, setSending
   const [selectedModel, setSelectedModel] = useState('');
   const [creating, setCreating] = useState(false);
 
+  // 과거 assistant 메시지의 실행 단계를 캐시 (task_id → ExecutionStep[])
+  const [historicSteps, setHistoricSteps] = useState<Record<string, ExecutionStep[]>>({});
+
   // Reload messages when task completes (detected by parent polling clearing activeTaskId)
   const prevTaskIdRef = useRef<string | null>(activeTaskId);
   useEffect(() => {
-    // If task was active and now cleared → task completed, reload messages
     if (prevTaskIdRef.current && !activeTaskId && activeSession) {
-      loadMessages(activeSession);
-      // 실행 단계를 초기화하여 messages와 중복 표시 방지
-      // (finish step의 content가 messages의 assistant 메시지와 동일하므로)
-      setExecSteps([]);
+      // 완료된 task의 execSteps를 historicSteps로 보존
+      if (execSteps.length > 0) {
+        setHistoricSteps(prev => ({ ...prev, [prevTaskIdRef.current!]: execSteps }));
+      }
+      // task 완료 후 DB에 저장될 시간을 주고 메시지 리로드
+      const timer = setTimeout(async () => {
+        await loadMessages(activeSession);
+      }, 1500);
+      prevTaskIdRef.current = activeTaskId;
+      return () => clearTimeout(timer);
     }
     prevTaskIdRef.current = activeTaskId;
   }, [activeTaskId, activeSession]);
@@ -278,7 +289,39 @@ function ChatTab({ sandboxId, activeTaskId, setActiveTaskId, sending, setSending
   async function loadMessages(sessionId: string) {
     try {
       const res = await getMessages(sessionId);
-      setMessages(res.messages || []);
+      const msgs = res.messages || [];
+      // Smart merge: prevent flickering by not downgrading the message list.
+      // If DB has fewer real messages than what we're showing (minus temps), keep current.
+      setMessages(prev => {
+        const prevReal = prev.filter(m => !m.id.startsWith('temp-'));
+        // DB caught up or has more messages: use DB version
+        if (msgs.length >= prevReal.length) return msgs;
+        // DB hasn't saved the latest assistant message yet — keep existing
+        return prev;
+      });
+
+      // assistant 메시지에 task_id가 있으면 해당 task의 실행 단계를 가져옵니다.
+      const taskIds = msgs
+        .filter((m: ConversationMessage) => m.role === 'assistant' && m.task_id)
+        .map((m: ConversationMessage) => m.task_id!)
+        .filter((tid: string) => !historicSteps[tid]);
+
+      if (taskIds.length > 0) {
+        const newSteps: Record<string, ExecutionStep[]> = {};
+        await Promise.all(
+          taskIds.map(async (tid: string) => {
+            try {
+              const stepRes = await getExecutionSteps(tid);
+              if (stepRes.steps && stepRes.steps.length > 0) {
+                newSteps[tid] = stepRes.steps;
+              }
+            } catch { /* ignore */ }
+          })
+        );
+        if (Object.keys(newSteps).length > 0) {
+          setHistoricSteps(prev => ({ ...prev, ...newSteps }));
+        }
+      }
     } catch { /* ignore */ }
   }
 
@@ -305,25 +348,12 @@ function ChatTab({ sandboxId, activeTaskId, setActiveTaskId, sending, setSending
     setInput('');
     setMessages(prev => [...prev, { id: 'temp-' + Date.now(), session_id: activeSession!, role: 'user', content: userMsg, cost: 0, created_at: new Date().toISOString() }]);
 
-    // Check if user wants autonomous execution
-    const execTriggers = ['진행해', '실행해', 'execute', 'go ahead', 'proceed'];
-    const isExecRequest = execTriggers.some(t => userMsg.toLowerCase().includes(t));
-
-    if (isExecRequest && messages.length > 0) {
-      // Gather context from conversation for task description
-      const taskContext = messages.filter(m => m.role === 'user').map(m => m.content).join('\n') + '\n' + userMsg;
-      try {
-        const res = await executeTask(activeSession!, taskContext);
-        setActiveTaskId(res.task_id);
-        setExecSteps([]);
-        addToast('success', '자율 실행이 시작되었습니다.');
-      } catch (error) {
-        addToast('error', error instanceof ApiError ? error.message : '실행 시작에 실패했습니다.');
-      }
-      return;
+    // 현재 실행 중이던 execSteps를 historicSteps로 보존 (사라지지 않도록)
+    if (execSteps.length > 0 && activeTaskId) {
+      setHistoricSteps(prev => ({ ...prev, [activeTaskId]: execSteps }));
     }
 
-    // Normal chat mode - send message asynchronously and poll for completion
+    // 모든 메시지는 sendMessage → SendMessageAsync 경로로 통일
     setSending(true);
     setExecSteps([]);
     setActiveTaskId(null);
@@ -356,7 +386,8 @@ function ChatTab({ sandboxId, activeTaskId, setActiveTaskId, sending, setSending
   }
 
   // Group action+observation pairs and render execution steps inline
-  function renderExecSteps(steps: ExecutionStep[], isRunning: boolean) {
+  // skipFinish=true: historic steps에서 finish step을 건너뜀 (assistant 메시지가 이미 최종 응답을 표시하므로)
+  function renderExecSteps(steps: ExecutionStep[], isRunning: boolean, skipFinish = false) {
     const elements: React.ReactNode[] = [];
     let i = 0;
 
@@ -391,9 +422,15 @@ function ChatTab({ sandboxId, activeTaskId, setActiveTaskId, sending, setSending
         );
         i += observation ? 2 : 1;
       } else if (step.step_type === 'finish') {
-        // finish step의 content는 렌더링하지 않음.
-        // 최종 응답은 messages 목록의 assistant 메시지로 표시되므로
-        // 여기서 렌더링하면 중복됩니다.
+        // skipFinish=false (실시간 실행): finish step을 렌더링 (DB에 아직 assistant 메시지가 없으므로)
+        // skipFinish=true (과거 히스토리): 건너뜀 (assistant 메시지에 이미 최종 응답이 있으므로)
+        if (!skipFinish && step.content) {
+          elements.push(
+            <div key={step.id} className="text-sm text-zinc-200 my-2">
+              <Markdown content={step.content} />
+            </div>
+          );
+        }
         i++;
       } else if (step.step_type === 'error') {
         elements.push(
@@ -473,47 +510,82 @@ function ChatTab({ sandboxId, activeTaskId, setActiveTaskId, sending, setSending
           <>
             {/* Messages + inline execution steps */}
             <div className="flex-1 overflow-y-auto p-4 space-y-4">
-              {messages.map((msg, i) => (
-                <div key={msg.id || i} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                  <div className={`rounded-2xl px-4 py-3 ${
-                    msg.role === 'user'
-                      ? 'max-w-[80%] bg-blue-600 text-white'
-                      : 'max-w-[90%] w-full'
-                  }`}>
-                    {msg.role === 'user' ? (
-                      <p className="whitespace-pre-wrap text-sm">{msg.content}</p>
-                    ) : (
-                      <div className="text-sm text-zinc-200">
-                        <Markdown content={msg.content} />
+              {(() => {
+                const hasLiveSteps = execSteps.length > 0;
+                const hasFinishStep = execSteps.some(s => s.step_type === 'finish' && s.content);
+
+                // 현재 실행의 finish step과 동일한 마지막 assistant 메시지 스킵
+                let skipLastAssistant = false;
+                if (hasLiveSteps && hasFinishStep && messages.length > 0) {
+                  const lastMsg = messages[messages.length - 1];
+                  if (lastMsg.role === 'assistant') {
+                    skipLastAssistant = true;
+                  }
+                }
+
+                return (
+                  <>
+                    {messages.map((msg, i) => {
+                      if (skipLastAssistant && i === messages.length - 1 && msg.role === 'assistant') {
+                        return null;
+                      }
+
+                      return (
+                        <div key={msg.id || i}>
+                          {/* assistant 메시지 위에 연결된 과거 실행 단계 표시 */}
+                          {msg.role === 'assistant' && msg.task_id && historicSteps[msg.task_id] &&
+                            historicSteps[msg.task_id].some(s => s.step_type !== 'finish' && s.step_type !== 'error') && (
+                            <div className="flex justify-start mb-2">
+                              <div className="max-w-[90%] w-full">
+                                {renderExecSteps(historicSteps[msg.task_id], false, true)}
+                              </div>
+                            </div>
+                          )}
+                          <div className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                            <div className={`rounded-2xl px-4 py-3 ${
+                              msg.role === 'user'
+                                ? 'max-w-[80%] bg-blue-600 text-white'
+                                : 'max-w-[90%] w-full'
+                            }`}>
+                              {msg.role === 'user' ? (
+                                <p className="whitespace-pre-wrap text-sm">{msg.content}</p>
+                              ) : (
+                                <div className="text-sm text-zinc-200">
+                                  <Markdown content={msg.content} />
+                                </div>
+                              )}
+                              {msg.token_usage && (
+                                <p className="text-xs mt-2 opacity-60">
+                                  {msg.token_usage.total_tokens} tokens · ${msg.cost?.toFixed(4)}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {/* 현재 진행 중인 실행 단계 (실시간 폴링) */}
+                    {hasLiveSteps && (
+                      <div className="flex justify-start">
+                        <div className="max-w-[90%] w-full">
+                          {renderExecSteps(execSteps, sending || !!activeTaskId)}
+                        </div>
                       </div>
                     )}
-                    {msg.token_usage && (
-                      <p className="text-xs mt-2 opacity-60">
-                        {msg.token_usage.total_tokens} tokens · ${msg.cost?.toFixed(4)}
-                      </p>
+
+                    {/* Loading indicator when no steps yet */}
+                    {sending && execSteps.length === 0 && (
+                      <div className="flex justify-start">
+                        <div className="flex items-center gap-2 text-zinc-400 text-sm px-1">
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>에이전트가 작업을 준비하고 있습니다...</span>
+                        </div>
+                      </div>
                     )}
-                  </div>
-                </div>
-              ))}
-
-              {/* Live execution steps - shown inline after messages */}
-              {execSteps.length > 0 && (
-                <div className="flex justify-start">
-                  <div className="max-w-[90%] w-full">
-                    {renderExecSteps(execSteps, sending || !!activeTaskId)}
-                  </div>
-                </div>
-              )}
-
-              {/* Loading indicator when no steps yet */}
-              {sending && execSteps.length === 0 && (
-                <div className="flex justify-start">
-                  <div className="flex items-center gap-2 text-zinc-400 text-sm px-1">
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>에이전트가 작업을 준비하고 있습니다...</span>
-                  </div>
-                </div>
-              )}
+                  </>
+                );
+              })()}
               <div ref={messagesEndRef} />
             </div>
 
@@ -797,6 +869,22 @@ function FilesTab({ sandboxId }: { sandboxId: string }) {
                 <File className="w-4 h-4 text-zinc-400" />
                 <span className="text-sm font-medium text-white">{selectedFile}</span>
               </div>
+              <button
+                onClick={async () => {
+                  if (!selectedFile) return;
+                  try {
+                    await downloadFile(sandboxId, selectedFile);
+                    addToast('success', '파일 다운로드 시작');
+                  } catch {
+                    addToast('error', '파일 다운로드 실패');
+                  }
+                }}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-sm text-zinc-400 hover:text-white hover:bg-zinc-800 rounded-lg transition-colors"
+                title="파일 다운로드"
+              >
+                <Download className="w-4 h-4" />
+                <span className="hidden sm:inline">다운로드</span>
+              </button>
             </div>
             <div className="flex-1 overflow-auto p-4">
               {loadingContent ? (
@@ -1002,6 +1090,155 @@ function TerminalTab({ sandboxId }: { sandboxId: string }) {
         {ports.length === 0 && (
           <p className="text-xs text-zinc-600">열린 포트가 없습니다.</p>
         )}
+      </div>
+    </div>
+  );
+}
+
+// ============ Skills Tab ============
+
+const SKILL_ICONS: Record<string, string> = {
+  pptx: '📊',
+  docx: '📝',
+  pdf: '📄',
+  xlsx: '📈',
+};
+
+function SkillsTab({ sandboxId }: { sandboxId: string }) {
+  const [skills, setSkills] = useState<SkillInfo[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [actionInProgress, setActionInProgress] = useState<string | null>(null);
+  const { addToast } = useToast();
+
+  const fetchSkills = useCallback(async () => {
+    try {
+      const res = await listSandboxSkills(sandboxId);
+      setSkills(res.skills || []);
+    } catch {
+      addToast('error', '스킬 목록을 불러오지 못했습니다');
+    } finally {
+      setLoading(false);
+    }
+  }, [sandboxId, addToast]);
+
+  useEffect(() => { fetchSkills(); }, [fetchSkills]);
+
+  // Poll for installing status
+  const hasInstalling = skills.some(s => s.status === 'installing');
+  useEffect(() => {
+    if (!hasInstalling) return;
+    const interval = setInterval(fetchSkills, 3000);
+    return () => clearInterval(interval);
+  }, [hasInstalling, fetchSkills]);
+
+  const handleInstall = async (skillName: string) => {
+    setActionInProgress(skillName);
+    try {
+      await installSkill(sandboxId, skillName);
+      addToast('success', `${skillName} 스킬 설치 시작`);
+      await fetchSkills();
+    } catch {
+      addToast('error', `${skillName} 설치 실패`);
+    } finally {
+      setActionInProgress(null);
+    }
+  };
+
+  const handleRemove = async (skillName: string) => {
+    setActionInProgress(skillName);
+    try {
+      await removeSkill(sandboxId, skillName);
+      addToast('success', `${skillName} 스킬 제거됨`);
+      await fetchSkills();
+    } catch {
+      addToast('error', `${skillName} 제거 실패`);
+    } finally {
+      setActionInProgress(null);
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center h-64">
+        <Loader2 className="w-6 h-6 animate-spin text-zinc-400" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between">
+        <div>
+          <h3 className="text-lg font-semibold text-white">스킬</h3>
+          <p className="text-sm text-zinc-400 mt-1">
+            에이전트가 전문 작업을 수행할 수 있도록 스킬을 설치하세요. 설치된 스킬은 에이전트가 자동으로 인식합니다.
+          </p>
+        </div>
+        <button onClick={fetchSkills} className="p-2 text-zinc-400 hover:text-white hover:bg-zinc-800 rounded-lg">
+          <RefreshCw className="w-4 h-4" />
+        </button>
+      </div>
+
+      {skills.length === 0 && (
+        <div className="text-center py-12 text-zinc-500">
+          <Puzzle className="w-12 h-12 mx-auto mb-3 opacity-50" />
+          <p>사용 가능한 스킬이 없습니다.</p>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {skills.map(skill => (
+          <div key={skill.name} className={`p-4 rounded-xl border transition-colors ${
+            skill.installed
+              ? 'bg-blue-500/5 border-blue-500/20'
+              : 'bg-zinc-900 border-zinc-800 hover:border-zinc-700'
+          }`}>
+            <div className="flex items-start justify-between">
+              <div className="flex items-center gap-3">
+                <span className="text-2xl">{SKILL_ICONS[skill.name] || '🧩'}</span>
+                <div>
+                  <h4 className="font-medium text-white">{skill.name}</h4>
+                  <span className={`inline-block mt-1 text-xs px-2 py-0.5 rounded-full ${
+                    skill.status === 'installed'
+                      ? 'bg-green-500/10 text-green-400'
+                      : skill.status === 'installing'
+                      ? 'bg-yellow-500/10 text-yellow-400'
+                      : skill.status === 'failed'
+                      ? 'bg-red-500/10 text-red-400'
+                      : 'bg-zinc-800 text-zinc-400'
+                  }`}>
+                    {skill.status === 'installed' ? '설치됨' :
+                     skill.status === 'installing' ? '설치 중...' :
+                     skill.status === 'failed' ? '설치 실패' : '미설치'}
+                  </span>
+                </div>
+              </div>
+
+              {actionInProgress === skill.name ? (
+                <Loader2 className="w-5 h-5 animate-spin text-zinc-400" />
+              ) : skill.installed ? (
+                <button
+                  onClick={() => handleRemove(skill.name)}
+                  className="p-2 text-zinc-400 hover:text-red-400 hover:bg-zinc-800 rounded-lg transition-colors"
+                  title="스킬 제거"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              ) : skill.status !== 'installing' ? (
+                <button
+                  onClick={() => handleInstall(skill.name)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-sm rounded-lg transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />설치
+                </button>
+              ) : null}
+            </div>
+
+            <p className="text-sm text-zinc-400 mt-3 line-clamp-2">
+              {skill.description || '설명 없음'}
+            </p>
+          </div>
+        ))}
       </div>
     </div>
   );

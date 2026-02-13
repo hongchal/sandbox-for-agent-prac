@@ -1,11 +1,15 @@
 package sandbox
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"log"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -50,9 +54,9 @@ func DefaultK8sConfig() *K8sConfig {
 		RuntimeClass:     "kata", // Kata Containers with Firecracker
 		DefaultImage:     "ghcr.io/agent-sandbox/agent-runtime:latest",
 		AgentWorkerImage: "agent-worker:latest",
-		CPULimit:         "1",
-		MemoryLimit:      "512Mi",
-		StorageLimit:     "1Gi",
+		CPULimit:         "2",
+		MemoryLimit:      "1Gi",
+		StorageLimit:     "5Gi",
 		Labels: map[string]string{
 			"app.kubernetes.io/managed-by": "agent-sandbox-platform",
 		},
@@ -148,15 +152,18 @@ func (k *K8sClient) CreateSandboxPod(ctx context.Context, sandboxID string, agen
 			Labels:    labels,
 		},
 		Spec: corev1.PodSpec{
-			RestartPolicy:                corev1.RestartPolicyNever,
+			RestartPolicy:                corev1.RestartPolicyAlways,
 			AutomountServiceAccountToken: &disableServiceAccount,
 			// Pod-level security context
+			// The sandbox pod IS the isolation boundary. Inside it, the agent needs
+			// sufficient permissions to install packages, run services, etc.
+			// Isolation is enforced at the pod/namespace level, not inside the container.
 			SecurityContext: &corev1.PodSecurityContext{
-				// Run all containers as non-root user (UID 1000)
-				RunAsUser:    int64Ptr(1000),
-				RunAsGroup:   int64Ptr(1000),
-				RunAsNonRoot: boolPtr(true),
-				FSGroup:      int64Ptr(1000),
+				// Start as sandbox user (UID 1000), but allow privilege escalation via sudo
+				RunAsUser:  int64Ptr(1000),
+				RunAsGroup: int64Ptr(1000),
+				FSGroup:    int64Ptr(1000),
+				// RunAsNonRoot intentionally omitted: sudo needs to escalate to root
 			},
 			Containers: []corev1.Container{
 				// Sidecar: agent-worker (ReAct loop + LLM + tool execution)
@@ -169,21 +176,27 @@ func (k *K8sClient) CreateSandboxPod(ctx context.Context, sandboxID string, agen
 					},
 					Env: workerEnvVars,
 					SecurityContext: &corev1.SecurityContext{
-						AllowPrivilegeEscalation: boolPtr(false),
+						// Allow sudo to work (setuid bit requires privilege escalation)
+						AllowPrivilegeEscalation: boolPtr(true),
+						// Drop dangerous capabilities but keep enough for sudo + package management
 						Capabilities: &corev1.Capabilities{
-							Drop: []corev1.Capability{"ALL"},
+							Drop: []corev1.Capability{
+								"NET_RAW",    // Prevent raw socket attacks
+								"SYS_ADMIN",  // Prevent mount/cgroup manipulation
+								"SYS_PTRACE", // Prevent process tracing outside sandbox
+								"MKNOD",      // Prevent device node creation
+							},
+							Add: []corev1.Capability{
+								"SETUID",           // Required for sudo
+								"SETGID",           // Required for sudo
+								"CHOWN",            // Required for package installation (chown files)
+								"DAC_OVERRIDE",     // Required for writing to system dirs (apt/pip)
+								"FOWNER",           // Required for package management
+								"NET_BIND_SERVICE", // Allow binding to ports < 1024
+							},
 						},
 					},
-					Resources: corev1.ResourceRequirements{
-						Limits: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("500m"),
-							corev1.ResourceMemory: resource.MustParse("256Mi"),
-						},
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("100m"),
-							corev1.ResourceMemory: resource.MustParse("128Mi"),
-						},
-					},
+					Resources: k.buildWorkerResourceRequirements(resOpts),
 					VolumeMounts: []corev1.VolumeMount{
 						{Name: "workspace", MountPath: "/workspace"},
 					},
@@ -194,8 +207,22 @@ func (k *K8sClient) CreateSandboxPod(ctx context.Context, sandboxID string, agen
 								Port: intstr.FromInt(9090),
 							},
 						},
-						InitialDelaySeconds: 2,
-						PeriodSeconds:       5,
+						InitialDelaySeconds: 5,
+						PeriodSeconds:       10,
+						TimeoutSeconds:      5,
+						FailureThreshold:    6,
+					},
+					LivenessProbe: &corev1.Probe{
+						ProbeHandler: corev1.ProbeHandler{
+							HTTPGet: &corev1.HTTPGetAction{
+								Path: "/health",
+								Port: intstr.FromInt(9090),
+							},
+						},
+						InitialDelaySeconds: 30,
+						PeriodSeconds:       30,
+						TimeoutSeconds:      10,
+						FailureThreshold:    5, // 30s * 5 = 150s before kill (LLM calls can be slow)
 					},
 				},
 				// Main: runtime (user terminal + web server)
@@ -206,12 +233,25 @@ func (k *K8sClient) CreateSandboxPod(ctx context.Context, sandboxID string, agen
 					Command:         []string{"sleep", "infinity"},
 					Env:             envVars,
 					SecurityContext: &corev1.SecurityContext{
-						AllowPrivilegeEscalation: boolPtr(false),
+						AllowPrivilegeEscalation: boolPtr(true),
 						Capabilities: &corev1.Capabilities{
-							Drop: []corev1.Capability{"ALL"},
+							Drop: []corev1.Capability{
+								"NET_RAW",
+								"SYS_ADMIN",
+								"SYS_PTRACE",
+								"MKNOD",
+							},
+							Add: []corev1.Capability{
+								"SETUID",
+								"SETGID",
+								"CHOWN",
+								"DAC_OVERRIDE",
+								"FOWNER",
+								"NET_BIND_SERVICE",
+							},
 						},
 					},
-					Resources: k.buildResourceRequirements(resOpts),
+					Resources: k.buildRuntimeResourceRequirements(),
 					VolumeMounts: []corev1.VolumeMount{
 						{Name: "workspace", MountPath: "/workspace"},
 					},
@@ -505,6 +545,48 @@ func (k *K8sClient) podName(sandboxID string) string {
 	return fmt.Sprintf("sandbox-%s", sandboxID)
 }
 
+// buildWorkerResourceRequirements creates K8s resource requirements for the agent-worker container.
+// agent-worker는 LLM API 호출 + 모든 도구(shell, pip, npm 등)를 직접 실행합니다.
+// 따라서 사용자가 선택한 sandbox 사양의 100%를 agent-worker에 할당합니다.
+func (k *K8sClient) buildWorkerResourceRequirements(opts *PodResourceOpts) corev1.ResourceRequirements {
+	cpuLimit := k.config.CPULimit
+	memLimit := k.config.MemoryLimit
+	if opts != nil {
+		if opts.CPULimit != "" {
+			cpuLimit = opts.CPULimit
+		}
+		if opts.MemoryLimit != "" {
+			memLimit = opts.MemoryLimit
+		}
+	}
+	return corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse(cpuLimit),
+			corev1.ResourceMemory: resource.MustParse(memLimit),
+		},
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("512Mi"),
+		},
+	}
+}
+
+// buildRuntimeResourceRequirements creates minimal K8s resource requirements for the runtime container.
+// runtime 컨테이너는 sleep infinity로 대기하며, 사용자 터미널 접속/웹서버 호스팅 용도입니다.
+// 실제 작업은 agent-worker에서 수행하므로 runtime은 최소 리소스만 할당합니다.
+func (k *K8sClient) buildRuntimeResourceRequirements() corev1.ResourceRequirements {
+	return corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("256Mi"),
+		},
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("50m"),
+			corev1.ResourceMemory: resource.MustParse("64Mi"),
+		},
+	}
+}
+
 // buildResourceRequirements creates K8s resource requirements from per-sandbox options
 func (k *K8sClient) buildResourceRequirements(opts *PodResourceOpts) corev1.ResourceRequirements {
 	cpuLimit := k.config.CPULimit
@@ -680,6 +762,209 @@ func (k *K8sClient) CleanupExposedPorts(ctx context.Context, sandboxID string) e
 		_ = k.clientset.CoreV1().Services(k.namespace).Delete(ctx, svc.Name, metav1.DeleteOptions{})
 	}
 	return nil
+}
+
+// InstallSkill copies skill files from the host into the sandbox pod's /workspace/.skills/<name>/ directory.
+// It uses tar over stdin to transfer the directory contents.
+func (k *K8sClient) InstallSkill(ctx context.Context, sandboxID string, skillName string, skillDir string) error {
+	// Validate skill name to prevent path traversal
+	if !validSkillNameRe.MatchString(skillName) {
+		return fmt.Errorf("invalid skill name %q", skillName)
+	}
+
+	podName := k.podName(sandboxID)
+
+	// Step 1: Create target directory
+	mkdirCmd := []string{"mkdir", "-p", fmt.Sprintf("/workspace/.skills/%s", skillName)}
+	if _, err := k.ExecInPod(ctx, sandboxID, mkdirCmd); err != nil {
+		return fmt.Errorf("failed to create skill directory: %w", err)
+	}
+
+	// Step 2: tar the skill directory on the host and pipe it into the pod
+	// We use exec with stdin to stream the tar archive
+	tarCmd := []string{"tar", "xf", "-", "-C", fmt.Sprintf("/workspace/.skills/%s", skillName)}
+
+	req := k.clientset.CoreV1().RESTClient().
+		Post().
+		Resource("pods").
+		Name(podName).
+		Namespace(k.namespace).
+		SubResource("exec").
+		VersionedParams(&corev1.PodExecOptions{
+			Container: "runtime",
+			Command:   tarCmd,
+			Stdin:     true,
+			Stdout:    true,
+			Stderr:    true,
+			TTY:       false,
+		}, scheme.ParameterCodec)
+
+	exec, err := remotecommand.NewSPDYExecutor(k.restConfig, "POST", req.URL())
+	if err != nil {
+		return fmt.Errorf("failed to create executor: %w", err)
+	}
+
+	// Create a tar archive of the skill directory
+	tarBuf, err := createTarArchive(skillDir)
+	if err != nil {
+		return fmt.Errorf("failed to create tar archive: %w", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	err = exec.StreamWithContext(ctx, remotecommand.StreamOptions{
+		Stdin:  tarBuf,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to install skill: %w (stderr: %s)", err, stderr.String())
+	}
+
+	log.Printf("[K8s] Installed skill %q in sandbox %s", skillName, sandboxID)
+	return nil
+}
+
+// validSkillNameRe validates skill names to prevent path traversal.
+var validSkillNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+// RemoveSkill removes a skill directory from the sandbox pod.
+func (k *K8sClient) RemoveSkill(ctx context.Context, sandboxID string, skillName string) error {
+	// Validate skill name to prevent path traversal (e.g. "../../etc")
+	if !validSkillNameRe.MatchString(skillName) {
+		return fmt.Errorf("invalid skill name %q", skillName)
+	}
+
+	rmCmd := []string{"rm", "-rf", fmt.Sprintf("/workspace/.skills/%s", skillName)}
+	_, err := k.ExecInPod(ctx, sandboxID, rmCmd)
+	if err != nil {
+		return fmt.Errorf("failed to remove skill: %w", err)
+	}
+	log.Printf("[K8s] Removed skill %q from sandbox %s", skillName, sandboxID)
+	return nil
+}
+
+// DownloadFile downloads a file from a sandbox pod by streaming it through tar.
+// Returns the raw file contents as a byte buffer.
+func (k *K8sClient) DownloadFile(ctx context.Context, sandboxID string, filePath string) ([]byte, string, error) {
+	podName := k.podName(sandboxID)
+
+	// Validate path: must be under /workspace and not contain ..
+	cleanPath := filepath.Clean(filePath)
+	if !strings.HasPrefix(cleanPath, "/workspace/") {
+		return nil, "", fmt.Errorf("file path must be under /workspace/")
+	}
+	if strings.Contains(cleanPath, "..") {
+		return nil, "", fmt.Errorf("path traversal not allowed")
+	}
+
+	// Use tar to stream the file from the pod
+	cmd := []string{"tar", "cf", "-", "-C", filepath.Dir(cleanPath), filepath.Base(cleanPath)}
+
+	req := k.clientset.CoreV1().RESTClient().Post().
+		Resource("pods").
+		Name(podName).
+		Namespace(k.namespace).
+		SubResource("exec").
+		VersionedParams(&corev1.PodExecOptions{
+			Container: "runtime",
+			Command:   cmd,
+			Stdin:     false,
+			Stdout:    true,
+			Stderr:    true,
+		}, scheme.ParameterCodec)
+
+	executor, err := remotecommand.NewSPDYExecutor(k.restConfig, "POST", req.URL())
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to create executor: %w", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	err = executor.StreamWithContext(ctx, remotecommand.StreamOptions{
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to download file: %w (stderr: %s)", err, stderr.String())
+	}
+
+	// Extract the single file from the tar archive
+	tr := tar.NewReader(&stdout)
+	header, err := tr.Next()
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to read tar: %w", err)
+	}
+
+	var content bytes.Buffer
+	if _, err := io.Copy(&content, tr); err != nil {
+		return nil, "", fmt.Errorf("failed to extract file: %w", err)
+	}
+
+	log.Printf("[K8s] Downloaded file %s (%d bytes) from sandbox %s", filePath, content.Len(), sandboxID)
+	return content.Bytes(), header.Name, nil
+}
+
+// createTarArchive creates a tar archive of a directory into a buffer using Go's archive/tar.
+// Security: Uses os.Lstat to avoid following symlinks and validates all paths stay within baseDir.
+func createTarArchive(dir string) (*bytes.Buffer, error) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	defer tw.Close()
+
+	absBaseDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve base dir: %w", err)
+	}
+
+	err = filepath.Walk(absBaseDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+
+		// Skip symlinks to prevent including files outside the skill directory
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+
+		// Build relative path and verify it stays within base directory
+		relPath, err := filepath.Rel(absBaseDir, path)
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(relPath, "..") {
+			return nil // Skip paths that escape the base directory
+		}
+
+		// Create tar header
+		header, err := tar.FileInfoHeader(info, "")
+		if err != nil {
+			return err
+		}
+		header.Name = relPath
+
+		if err := tw.WriteHeader(header); err != nil {
+			return err
+		}
+
+		// Write file content (skip directories)
+		if info.IsDir() {
+			return nil
+		}
+
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+
+		_, err = io.Copy(tw, f)
+		return err
+	})
+
+	if err != nil {
+		return nil, fmt.Errorf("failed to create tar: %w", err)
+	}
+
+	return &buf, nil
 }
 
 // IsK8sAvailable checks if Kubernetes is available

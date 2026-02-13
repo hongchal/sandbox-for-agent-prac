@@ -368,6 +368,21 @@ func (m *Manager) ExecInteractive(ctx context.Context, id string, stdin io.Reade
 	return m.k8s.ExecInteractive(ctx, id, stdin, stdout, stderr, tszQueue)
 }
 
+// DownloadFile downloads a file from the sandbox pod and returns its contents.
+func (m *Manager) DownloadFile(ctx context.Context, id string, filePath string) ([]byte, string, error) {
+	sandbox, err := m.GetSandbox(id)
+	if err != nil {
+		return nil, "", err
+	}
+	if sandbox.Status != model.SandboxStatusRunning && sandbox.Status != model.SandboxStatusOwned {
+		return nil, "", fmt.Errorf("sandbox is not running")
+	}
+	if !m.useK8s {
+		return nil, "", fmt.Errorf("file download not supported in simulated mode")
+	}
+	return m.k8s.DownloadFile(ctx, id, filePath)
+}
+
 // ExposePort exposes a sandbox pod port via NodePort Service.
 func (m *Manager) ExposePort(ctx context.Context, id string, port int) (*PortForwardInfo, error) {
 	if !m.useK8s {

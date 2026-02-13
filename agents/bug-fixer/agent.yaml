@@ -1,7 +1,7 @@
 id: bug-fixer
-name: Bug Fixer
-description: An AI agent that identifies and fixes bugs in code
-version: 1.0.0
+name: Code Reviewer
+description: An AI agent that reviews code and provides detailed feedback on quality, bugs, security, and best practices
+version: 2.0.0
 
 spec:
   # 모델(LLM)은 사용자가 채팅 시작 시 직접 선택합니다 (BYOK).
@@ -9,15 +9,15 @@ spec:
     - name: read_file
       description: Read a file from the filesystem
       type: filesystem
-    - name: write_file
-      description: Write content to a file
+    - name: list_files
+      description: List files in a directory
       type: filesystem
-    - name: shell
-      description: Execute shell commands and run tests
-      type: shell
     - name: search
       description: Search for text patterns in code files
       type: filesystem
+    - name: shell
+      description: Execute shell commands (linters, tests, static analysis)
+      type: shell
   runtime:
     image: agent-runtime:latest
     resources:
